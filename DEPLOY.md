@@ -119,19 +119,30 @@ tail -n 5 logs/maoyan_$(date +%Y%m%d).jsonl
 
 ## 5. 常见问题
 
-**Q: 构建报错 `python:3.12-slim: not found` / `failed to resolve source metadata for docker.io`？**
+**Q: 构建报错 `failed to resolve source metadata` / `python:3.12-slim: not found` / `load metadata for ... failed`？**
 
-这是国内服务器拉取 Docker Hub 被墙的典型问题。Dockerfile 已改用国内镜像源（华为云），若仍失败，按下面顺序排查：
+这是国内服务器拉取 Docker Hub 被墙的问题。报错出现在 BuildKit 的 metadata 阶段。**最有效的解法是先手动 pull 基础镜像**：
 
-**① 配置 Docker 镜像加速器（推荐，一劳永逸）**
+**① 手动拉取基础镜像（强烈推荐，能直接绕过 metadata 卡住）**
+```bash
+# 依次尝试各源，哪个能拉下就用哪个（约 1-2 分钟）
+docker pull docker.1panel.live/library/python:3.12-slim
+# 不行就换：
+docker pull swr.cn-north-4.myhuaweicloud.com/library/python:3.12-slim
+docker pull docker.m.daocloud.io/library/python:3.12-slim
+docker pull docker.1ms.run/library/python:3.12-slim
+```
+拉成功后，**把 Dockerfile 第 11 行的 `FROM` 改成你拉成功的那个源**（默认已是 `docker.1panel.live`），再 `docker compose up -d --build`。build 会直接复用本地已拉取的镜像，不再走 metadata 阶段。
+
+**② 配置 Docker 镜像加速器（一劳永逸）**
 ```bash
 sudo mkdir -p /etc/docker
 sudo tee /etc/docker/daemon.json <<'EOF'
 {
   "registry-mirrors": [
-    "https://docker.m.daocloud.io",
-    "https://dockerhub.icu",
     "https://docker.1panel.live",
+    "https://docker.m.daocloud.io",
+    "https://docker.1ms.run",
     "https://hub-mirror.c.163.com"
   ]
 }
@@ -139,27 +150,15 @@ EOF
 sudo systemctl daemon-reload
 sudo systemctl restart docker
 ```
-配置后 Dockerfile 里的 `FROM python:3.12-slim` 就能走加速器拉取。
+配置后可用标准写法 `FROM python:3.12-slim`（Docker 会自动走加速器）。
 
-**② 换 Dockerfile 里的基础镜像源**
-Dockerfile 顶部已注释了多个备选源，依次试（取消注释替换当前 FROM 行）：
-```dockerfile
-FROM swr.cn-north-4.myhuaweicloud.com/library/python:3.12-slim   # 华为云（默认）
-# FROM hub-mirror.c.163.com/library/python:3.12-slim              # 网易
-# FROM docker.m.daocloud.io/library/python:3.12-slim              # DaoCloud
-```
-改完重新 `docker compose up -d --build`。
-
-**③ 手动先拉取基础镜像，确认能通**
+**③ 验证**
 ```bash
-docker pull swr.cn-north-4.myhuaweicloud.com/library/python:3.12-slim
-# 能拉下来说明源可用，再 build 就会复用这个镜像
+docker info | grep -A6 "Registry Mirrors"    # 确认加速器已生效
+docker images | grep python                   # 确认基础镜像已拉取
 ```
 
-**④ 验证加速器是否生效**
-```bash
-docker info | grep -A5 "Registry Mirrors"
-```
+> 已知不稳定/失效的源（2026年实测）：`hub-mirror.c.163.com`、`dockerhub.icu`、`dockerpull.org`、`registry.docker-cn.com` 连接失败，不要用。
 
 **Q: 拉取镜像很慢？**
 同上，配置镜像加速器即可。清华源 pip 已在 Dockerfile 内配置，pip 装依赖不会慢。
