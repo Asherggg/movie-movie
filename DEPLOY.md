@@ -119,17 +119,52 @@ tail -n 5 logs/maoyan_$(date +%Y%m%d).jsonl
 
 ## 5. 常见问题
 
-**Q: 拉取镜像很慢？**
-配置 Docker 镜像加速器：
+**Q: 构建报错 `python:3.12-slim: not found` / `failed to resolve source metadata for docker.io`？**
+
+这是国内服务器拉取 Docker Hub 被墙的典型问题。Dockerfile 已改用国内镜像源（华为云），若仍失败，按下面顺序排查：
+
+**① 配置 Docker 镜像加速器（推荐，一劳永逸）**
 ```bash
 sudo mkdir -p /etc/docker
 sudo tee /etc/docker/daemon.json <<'EOF'
-{"registry-mirrors":["https://registry.cn-hangzhou.aliyuncs.com"]}
+{
+  "registry-mirrors": [
+    "https://docker.m.daocloud.io",
+    "https://dockerhub.icu",
+    "https://docker.1panel.live",
+    "https://hub-mirror.c.163.com"
+  ]
+}
 EOF
+sudo systemctl daemon-reload
 sudo systemctl restart docker
 ```
+配置后 Dockerfile 里的 `FROM python:3.12-slim` 就能走加速器拉取。
 
-**Q: 想改抓取间隔（默认 30 秒）？**
+**② 换 Dockerfile 里的基础镜像源**
+Dockerfile 顶部已注释了多个备选源，依次试（取消注释替换当前 FROM 行）：
+```dockerfile
+FROM swr.cn-north-4.myhuaweicloud.com/library/python:3.12-slim   # 华为云（默认）
+# FROM hub-mirror.c.163.com/library/python:3.12-slim              # 网易
+# FROM docker.m.daocloud.io/library/python:3.12-slim              # DaoCloud
+```
+改完重新 `docker compose up -d --build`。
+
+**③ 手动先拉取基础镜像，确认能通**
+```bash
+docker pull swr.cn-north-4.myhuaweicloud.com/library/python:3.12-slim
+# 能拉下来说明源可用，再 build 就会复用这个镜像
+```
+
+**④ 验证加速器是否生效**
+```bash
+docker info | grep -A5 "Registry Mirrors"
+```
+
+**Q: 拉取镜像很慢？**
+同上，配置镜像加速器即可。清华源 pip 已在 Dockerfile 内配置，pip 装依赖不会慢。
+
+**Q: 想改抓取间隔（默认 10 秒）？**
 编辑 `docker-compose.yml`，取消 `command` 行注释并改数值，然后 `docker compose up -d`。
 
 **Q: 磁盘空间 / 日志清理？**

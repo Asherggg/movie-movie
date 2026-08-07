@@ -48,6 +48,8 @@ docker compose up -d --build
 docker logs -f movie-movie           # 查看日志
 ```
 
+> ⚠️ 国内服务器若构建时报 `python:3.12-slim: not found`，是 Docker Hub 被墙。Dockerfile 已默认用华为云镜像源；如仍失败，按 [DEPLOY.md 第5节](DEPLOY.md#5-常见问题) 配置镜像加速器或切换 FROM 源。
+
 ## 命令行参数
 
 ```bash
