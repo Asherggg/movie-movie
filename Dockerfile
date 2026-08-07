@@ -1,11 +1,17 @@
 # 猫眼「奥德赛」排片监控 - Docker 镜像
 # 适配轻量云服务器（2核2G），使用 slim 基础镜像（约 150MB）
 #
-# 基础镜像走标准 docker.io：国内服务器需先在 /etc/docker/daemon.json
-# 配置镜像加速器（registry-mirrors），见 DEPLOY.md 第5节。
-# 配好后 docker pull 会自动走加速器，无需在此写死第三方源。
-
-FROM python:3.12-slim
+# 基础镜像拉取说明：
+# 若加速器对 python:3.12-slim 返回 not found，先手动拉取并打标准 tag，
+# build 会复用本地镜像，不再走网络：
+#   docker pull docker.m.daocloud.io/library/python:3.12-slim
+#   docker tag  docker.m.daocloud.io/library/python:3.12-slim python:3.12-slim
+# 也可用 --build-arg 指定其它源（见下方 ARG）。
+ARG REGISTRY=docker.io
+FROM ${REGISTRY}/library/python:3.12-slim
+# 备选构建方式（任选其一）：
+#   docker compose build --build-arg REGISTRY=docker.m.daocloud.io
+#   docker compose build --build-arg REGISTRY=docker.1panel.live
 
 # 时区设为北京时间（猫眼为北京时区服务，保证日志/时间戳一致）
 # PYTHONUNBUFFERED=1 使 docker logs 能实时输出（关闭 stdout 缓冲）
