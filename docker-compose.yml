@@ -4,7 +4,7 @@ services:
     image: maoyan-odyssey:latest
     container_name: maoyan-odyssey
     restart: unless-stopped      # 服务器重启或异常退出后自动拉起
-    env_file: .env               # 注入飞书 webhook/密钥
+    env_file: .env               # 从 .env 注入飞书 webhook/密钥/简报间隔
     environment:
       - TZ=Asia/Shanghai         # 容器时区（覆盖基础镜像默认）
     volumes:

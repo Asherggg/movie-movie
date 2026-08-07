@@ -65,17 +65,20 @@ python main.py [选项]
   --feishu-secret SECRET  飞书签名密钥（或环境变量 FEISHU_SECRET）
   --feishu-at-all     飞书推送时 @所有人
   --no-feishu         临时关闭飞书推送
+  --brief-interval N  整点简报间隔秒数（默认 3600，环境变量 BRIEF_INTERVAL）
+  --no-brief          关闭整点简报
 ```
 
 ## 配置说明
 
-飞书配置优先级：**命令行参数 > 环境变量 > 默认空值**。
+飞书配置优先级：**命令行参数 > 环境变量 > 默认值**。Docker 部署时在 `.env` 文件配置，见 [.env.example](.env.example)。
 
 | 环境变量 | 说明 | 示例 |
 |---------|------|------|
 | `FEISHU_WEBHOOK` | 飞书自定义机器人 Webhook 地址 | `https://open.feishu.cn/open-apis/bot/v2/hook/xxx` |
 | `FEISHU_SECRET` | 签名校验密钥（开启签名校验时填） | `LLB7dG...` |
 | `FEISHU_AT_ALL` | 是否 @所有人（1/0） | `1` |
+| `BRIEF_INTERVAL` | 整点简报间隔秒数（0=关闭，默认 3600） | `1800` |
 
 ### 获取飞书 Webhook
 
