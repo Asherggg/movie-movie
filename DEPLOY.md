@@ -121,20 +121,9 @@ tail -n 5 logs/maoyan_$(date +%Y%m%d).jsonl
 
 **Q: 构建报错 `failed to resolve source metadata` / `python:3.12-slim: not found` / `load metadata for ... failed`？**
 
-这是国内服务器拉取 Docker Hub 被墙的问题。报错出现在 BuildKit 的 metadata 阶段。**最有效的解法是先手动 pull 基础镜像**：
+这是国内服务器拉取 Docker Hub 被墙的问题。**首选方案是配置镜像加速器**，配好后 Dockerfile 的标准写法 `FROM python:3.12-slim` 即可自动走加速拉取。
 
-**① 手动拉取基础镜像（强烈推荐，能直接绕过 metadata 卡住）**
-```bash
-# 依次尝试各源，哪个能拉下就用哪个（约 1-2 分钟）
-docker pull docker.1panel.live/library/python:3.12-slim
-# 不行就换：
-docker pull swr.cn-north-4.myhuaweicloud.com/library/python:3.12-slim
-docker pull docker.m.daocloud.io/library/python:3.12-slim
-docker pull docker.1ms.run/library/python:3.12-slim
-```
-拉成功后，**把 Dockerfile 第 11 行的 `FROM` 改成你拉成功的那个源**（默认已是 `docker.1panel.live`），再 `docker compose up -d --build`。build 会直接复用本地已拉取的镜像，不再走 metadata 阶段。
-
-**② 配置 Docker 镜像加速器（一劳永逸）**
+**① 配置 Docker 镜像加速器（推荐，一劳永逸）**
 ```bash
 sudo mkdir -p /etc/docker
 sudo tee /etc/docker/daemon.json <<'EOF'
@@ -142,20 +131,27 @@ sudo tee /etc/docker/daemon.json <<'EOF'
   "registry-mirrors": [
     "https://docker.1panel.live",
     "https://docker.m.daocloud.io",
-    "https://docker.1ms.run",
-    "https://hub-mirror.c.163.com"
+    "https://docker.1ms.run"
   ]
 }
 EOF
 sudo systemctl daemon-reload
 sudo systemctl restart docker
 ```
-配置后可用标准写法 `FROM python:3.12-slim`（Docker 会自动走加速器）。
+配置后重新 `docker compose up -d --build` 即可。
 
-**③ 验证**
+**② 验证加速器是否生效**
 ```bash
-docker info | grep -A6 "Registry Mirrors"    # 确认加速器已生效
-docker images | grep python                   # 确认基础镜像已拉取
+docker info | grep -A6 "Registry Mirrors"    # 应显示配置的镜像源
+```
+
+**③ 备选：手动 pull 绕过 metadata 卡住**
+若加速器配了仍卡在 metadata 阶段，先手动拉基础镜像，build 时会复用本地镜像：
+```bash
+docker pull python:3.12-slim          # 走加速器拉取
+# 若仍失败，临时用带源前缀的地址手动拉，再 tag 回标准名：
+# docker pull docker.1panel.live/library/python:3.12-slim
+# docker tag  docker.1panel.live/library/python:3.12-slim  python:3.12-slim
 ```
 
 > 已知不稳定/失效的源（2026年实测）：`hub-mirror.c.163.com`、`dockerhub.icu`、`dockerpull.org`、`registry.docker-cn.com` 连接失败，不要用。
