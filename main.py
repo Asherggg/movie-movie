@@ -52,13 +52,19 @@ except ImportError:
 CINEMA_ID  = "37534"
 POI        = "1153113439"
 MOVIE_NAME = "奥德赛"
-INTERVAL   = 60        # 抓取间隔（秒）
+INTERVAL   = 30        # 抓取间隔（秒）
 JITTER     = 5         # 随机抖动 ±秒，避免固定节奏被风控
 TIMEOUT    = 15        # 单次请求超时（秒）
 RETRY      = 2         # 失败重试次数
 API_URL    = "https://m.maoyan.com/ajax/cinemaDetail"
 LOG_DIR    = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 BEEP_ON_NEW = True     # 发现新增场次时弹系统通知（--no-notify 可关闭）
+
+# 飞书群聊提醒（自定义机器人 Webhook）。留空则不推送；也可用环境变量/命令行覆盖。
+# 获取方式：飞书群 → 设置 → 群机器人 → 添加机器人 → 自定义机器人 → 复制 Webhook 地址
+FEISHU_WEBHOOK = os.environ.get("FEISHU_WEBHOOK", "")
+FEISHU_SECRET  = os.environ.get("FEISHU_SECRET", "")   # 启用签名校验时的密钥（可为空）
+FEISHU_AT_ALL  = os.environ.get("FEISHU_AT_ALL", "").lower() in ("1", "true", "yes")
 # ==========================================================
 
 UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
@@ -226,6 +232,82 @@ def notify(title, body):
     sys.stdout.flush()
 
 
+def _feishu_sign(timestamp, secret):
+    """飞书自定义机器人签名校验：HMAC-SHA256(timestamp + '\\n' + secret) 再 base64。"""
+    import hmac
+    import hashlib
+    import base64
+    string_to_sign = f"{timestamp}\n{secret}"
+    hmac_code = hmac.new(string_to_sign.encode("utf-8"),
+                         digestmod=hashlib.sha256).digest()
+    return base64.b64encode(hmac_code).decode("utf-8")
+
+
+def send_feishu(movie_name, cinema_name, changes, dates):
+    """向飞书群推送一张交互卡片。未配置 Webhook 则跳过；失败不中断监控。"""
+    if not FEISHU_WEBHOOK:
+        return False
+    # 构造卡片正文（lark_md）
+    lines = [f"**影院**：{cinema_name}", f"**影片**：{movie_name}"]
+    if changes["new_dates"]:
+        lines.append(f"**新增日期**：{'、'.join(changes['new_dates'])}")
+    if changes["new_seq"]:
+        sess_lines = []
+        for d in dates:
+            for s in d["sessions"]:
+                if s["seq"] in changes["new_seq"]:
+                    sess_lines.append(
+                        f"• {d['showDate'][5:]} {s['tm']}　{s['tp']}　{s['hall']}")
+                    if len(sess_lines) >= 8:
+                        break
+            if len(sess_lines) >= 8:
+                break
+        more = ("" if len(changes["new_seq"]) <= len(sess_lines)
+                else f"\n（共 {len(changes['new_seq'])} 场，仅展示前 {len(sess_lines)} 场）")
+        lines.append("**新增场次**：")
+        lines.append("\n".join(sess_lines) + more)
+    content = "\n".join(lines)
+    if FEISHU_AT_ALL:
+        content = '<at user_id="all">所有人</at>\n' + content
+
+    payload = {
+        "msg_type": "interactive",
+        "card": {
+            "config": {"wide_screen_mode": True, "enable_forward": True},
+            "header": {
+                "title": {"tag": "plain_text",
+                          "content": f"🔔「{movie_name}」有新排片！"},
+                "template": "orange",
+            },
+            "elements": [
+                {"tag": "div", "text": {"tag": "lark_md", "content": content}},
+            ],
+        },
+    }
+    if FEISHU_SECRET:
+        ts = str(int(time.time()))
+        payload["timestamp"] = ts
+        payload["sign"] = _feishu_sign(ts, FEISHU_SECRET)
+
+    try:
+        resp = requests.post(FEISHU_WEBHOOK, json=payload, timeout=10,
+                             headers={"Content-Type": "application/json"})
+        try:
+            rj = resp.json()
+        except Exception:
+            rj = {}
+        # 飞书成功返回 {"StatusCode":0,...} 或 {"code":0,"msg":"success"}；失败含 code/msg
+        ok = (rj.get("StatusCode", 1) == 0) or (rj.get("code", 1) == 0)
+        if not ok:
+            print(f"  (飞书推送失败: {rj})")
+            return False
+        print("  ✓ 已推送飞书群聊")
+        return True
+    except Exception as e:
+        print(f"  (飞书推送异常: {e})")
+        return False
+
+
 def monitor_once(session, cinema_id, poi, movie_name, prev_dates, prev_seq, is_initial):
     """执行一轮抓取。返回 (curr_dates, curr_seq, 是否成功)。"""
     t0 = time.time()
@@ -259,6 +341,7 @@ def monitor_once(session, cinema_id, poi, movie_name, prev_dates, prev_seq, is_i
             lines.append("新增场次: " + "、".join(new_times) + more)
         title = f"🔔「{movie_name}」有新排片！"
         notify(title, "\n".join(lines))
+        send_feishu(movie_name, cinema_name, changes, dates)
     return dates, seq_set, True
 
 
@@ -268,11 +351,25 @@ def main(args):
     cinema_id, poi, movie_name = args.cinema, args.poi, args.movie
     interval = args.interval
 
+    # 飞书配置：命令行 > 环境变量(已读入常量) > 默认空。--no-feishu 可临时关闭。
+    global FEISHU_WEBHOOK, FEISHU_SECRET, FEISHU_AT_ALL
+    if args.feishu_webhook is not None:
+        FEISHU_WEBHOOK = args.feishu_webhook
+    if args.feishu_secret is not None:
+        FEISHU_SECRET = args.feishu_secret
+    if args.feishu_at_all:
+        FEISHU_AT_ALL = True
+    if args.no_feishu:
+        FEISHU_WEBHOOK = ""
+
+    feishu_status = "已启用" + ("（@所有人）" if FEISHU_AT_ALL else "") if FEISHU_WEBHOOK else "未配置（--feishu-webhook 设置）"
+
     print(f"开始监控「{movie_name}」排片")
     print(f"  影院 ID : {cinema_id}   poi : {poi}")
     print(f"  抓取间隔: {interval}s（±{JITTER}s 抖动）  超时: {TIMEOUT}s  重试: {RETRY}")
     print(f"  日志目录: {LOG_DIR}")
     print(f"  数据源  : {API_URL}")
+    print(f"  系统通知: {'开' if BEEP_ON_NEW else '关'}    飞书推送: {feishu_status}")
     print("-" * 66 + "\n")
 
     prev_dates, prev_seq, is_initial = [], set(), True
@@ -303,6 +400,12 @@ def parse_args():
     p.add_argument("--interval", type=int, default=INTERVAL, help=f"抓取间隔秒数（默认 {INTERVAL}）")
     p.add_argument("--once", action="store_true", help="只抓取一次后退出（测试用）")
     p.add_argument("--no-notify", action="store_true", help="关闭新增场次的系统通知")
+    p.add_argument("--feishu-webhook", default=None,
+                   help="飞书自定义机器人 Webhook 地址（或用环境变量 FEISHU_WEBHOOK）")
+    p.add_argument("--feishu-secret", default=None,
+                   help="飞书签名校验密钥（开启签名时使用，或环境变量 FEISHU_SECRET）")
+    p.add_argument("--feishu-at-all", action="store_true", help="飞书推送时 @所有人")
+    p.add_argument("--no-feishu", action="store_true", help="临时关闭飞书推送")
     return p.parse_args()
 
 
