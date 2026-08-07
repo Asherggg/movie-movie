@@ -52,7 +52,7 @@ except ImportError:
 CINEMA_ID  = "37534"
 POI        = "1153113439"
 MOVIE_NAME = "奥德赛"
-INTERVAL   = 30        # 抓取间隔（秒）
+INTERVAL   = 10        # 抓取间隔（秒）
 JITTER     = 5         # 随机抖动 ±秒，避免固定节奏被风控
 TIMEOUT    = 15        # 单次请求超时（秒）
 RETRY      = 2         # 失败重试次数
@@ -227,9 +227,10 @@ def notify(title, body):
             return
         except Exception as e:
             print(f"  (系统通知发送失败，回退响铃: {e})")
-    # 后备：控制台响铃
-    sys.stdout.write("\a")
-    sys.stdout.flush()
+    # 后备：仅在 Windows 终端响铃（服务器无桌面，响铃无意义，靠飞书通知）
+    if sys.platform.startswith("win"):
+        sys.stdout.write("\a")
+        sys.stdout.flush()
 
 
 def _feishu_sign(timestamp, secret):
