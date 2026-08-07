@@ -79,6 +79,8 @@ python main.py [选项]
 | `FEISHU_SECRET` | 签名校验密钥（开启签名校验时填） | `LLB7dG...` |
 | `FEISHU_AT_ALL` | 是否 @所有人（1/0） | `1` |
 | `BRIEF_INTERVAL` | 整点简报间隔秒数（0=关闭，默认 3600） | `1800` |
+| `LOG_RETENTION_DAYS` | 排片日志保留天数（启动时清理旧文件，0=不清理） | `30` |
+| `LOG_RISK_MAX_BYTES` | risk.log 单文件大小上限，超限轮转（默认 5MB） | `5242880` |
 
 ### 获取飞书 Webhook
 
@@ -104,10 +106,13 @@ python main.py [选项]
 
 ## 日志
 
-| 文件 | 内容 |
-|------|------|
-| `logs/maoyan_YYYYMMDD.jsonl` | 每轮排片快照（日期/场次/变更摘要），按天分文件 |
-| `logs/risk.log` | 风控事件记录 |
+| 文件 | 内容 | 限制机制 |
+|------|------|---------|
+| `logs/maoyan_YYYYMMDD.jsonl` | 每轮排片快照（日期/场次/变更摘要），按天分文件 | 启动时清理超过 `LOG_RETENTION_DAYS` 天的旧文件（默认 30 天） |
+| `logs/risk.log` | 风控事件记录 | 单文件超 `LOG_RISK_MAX_BYTES`（默认 5MB）自动轮转为 `risk.log.1` |
+| Docker stdout | `docker logs` 输出 | docker-compose 限制 10MB×3 文件轮转（最多 30MB） |
+
+三层限制确保长期运行不会撑满磁盘。相关配置见 [.env.example](.env.example)。
 
 ## 项目结构
 

@@ -69,6 +69,11 @@ FEISHU_AT_ALL  = os.environ.get("FEISHU_AT_ALL", "").lower() in ("1", "true", "y
 # 整点简报：每隔 BRIEF_INTERVAL 秒发一次当前排片快照（默认 3600s = 1 小时）。
 # 可用环境变量 BRIEF_INTERVAL 覆盖，或 --brief-interval / --no-brief 调整。
 BRIEF_INTERVAL = int(os.environ.get("BRIEF_INTERVAL", "3600"))
+
+# 日志保留：启动时清理 logs/ 下超过 LOG_RETENTION_DAYS 天的 .jsonl 文件。
+# risk.log 单文件超过 LOG_RISK_MAX_BYTES 字节则自动轮转（保留1个备份）。
+LOG_RETENTION_DAYS = int(os.environ.get("LOG_RETENTION_DAYS", "30"))
+LOG_RISK_MAX_BYTES  = int(os.environ.get("LOG_RISK_MAX_BYTES", str(5 * 1024 * 1024)))  # 5MB
 # ==========================================================
 
 UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
@@ -145,12 +150,18 @@ def fetch(session, cinema_id, poi):
 
 
 def _log_risk(kind, status_code, snippet):
-    """将风控事件追加到 logs/risk.log，便于事后排查。"""
+    """将风控事件写入 logs/risk.log，单文件超过阈值则轮转（保留1个 .1 备份）。"""
     os.makedirs(LOG_DIR, exist_ok=True)
     path = os.path.join(LOG_DIR, "risk.log")
     line = (f"[{datetime.now():%Y-%m-%d %H:%M:%S}] kind={kind} "
             f"status={status_code} snippet={snippet!r}\n")
     try:
+        # 写入前检查大小，超限则轮转：risk.log -> risk.log.1
+        try:
+            if os.path.getsize(path) >= LOG_RISK_MAX_BYTES:
+                os.replace(path, path + ".1")
+        except OSError:
+            pass
         with open(path, "a", encoding="utf-8") as f:
             f.write(line)
     except Exception:
@@ -265,6 +276,27 @@ def write_log(movie, cinema_name, dates, changes):
     }
     with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def cleanup_old_logs():
+    """启动时清理 logs/ 下超过 LOG_RETENTION_DAYS 天的 maoyan_*.jsonl 文件。
+
+    risk.log 由 _log_risk 按大小轮转，此处不处理；仅清理按天分的排片快照。
+    """
+    if LOG_RETENTION_DAYS <= 0:
+        return  # <=0 表示不清理
+    import glob
+    cutoff = time.time() - LOG_RETENTION_DAYS * 86400
+    removed = 0
+    for f in glob.glob(os.path.join(LOG_DIR, "maoyan_*.jsonl")):
+        try:
+            if os.path.getmtime(f) < cutoff:
+                os.remove(f)
+                removed += 1
+        except OSError:
+            pass
+    if removed:
+        print(f"  🧹 已清理 {removed} 个超过 {LOG_RETENTION_DAYS} 天的旧日志文件")
 
 
 def notify(title, body):
@@ -450,6 +482,7 @@ def monitor_once(session, cinema_id, poi, movie_name, prev_dates, prev_seq, is_i
 
 def main(args):
     os.makedirs(LOG_DIR, exist_ok=True)
+    cleanup_old_logs()              # 启动时清理过期日志
     session = requests.Session()
     cinema_id, poi, movie_name = args.cinema, args.poi, args.movie
     interval = args.interval

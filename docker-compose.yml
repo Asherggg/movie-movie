@@ -7,6 +7,12 @@ services:
     env_file: .env               # 从 .env 注入飞书 webhook/密钥/简报间隔
     environment:
       - TZ=Asia/Shanghai         # 容器时区（覆盖基础镜像默认）
+    # Docker 日志轮转：stdout 日志最多 10MB×3 文件，防止撑满磁盘
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     volumes:
       - ./logs:/app/logs         # 日志持久化到宿主机，容器重建不丢
     # 如需调整抓取间隔，取消下面注释（单位：秒）
