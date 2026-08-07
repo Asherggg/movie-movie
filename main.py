@@ -1,0 +1,316 @@
+# -*- coding: utf-8 -*-
+"""
+猫眼「奥德赛」排片监控爬虫
+================================================================
+目标影院 : MOViE MOViE 影城（前滩太古里店）   cinemaId=37534  poi=1153113439
+目标影片 : 奥德赛
+功能     : 每隔固定时间(默认60秒)抓取一次排片，提取「奥德赛」的观影日期与
+           场次，实时打印 + 写入日志；检测到新增日期/场次时高亮提醒(可响铃)。
+数据源   : 猫眼移动端接口 m.maoyan.com/ajax/cinemaDetail
+           （PC 端 www.maoyan.com 有 403 反爬，移动端接口可用）
+依赖     : requests   (pip install requests)
+
+说明     : 价格字段 sellPr 为猫眼字体加密(stonefont)，难以稳定解密，故本工具
+           聚焦「观影日期 + 场次时间/厅/制式/语言」，不显示价格。
+用法     :
+    python main.py                 # 默认每 60 秒抓取一次，循环监控
+    python main.py --interval 30   # 改为每 30 秒
+    python main.py --once          # 只抓一次（测试用）
+    python main.py --movie 奥德赛 --cinema 37534 --poi 1153113439
+"""
+
+import argparse
+import json
+import os
+import random
+import sys
+import time
+from datetime import datetime
+
+try:
+    import requests
+except ImportError:
+    print("缺少依赖 requests，请先安装:  pip install requests")
+    sys.exit(1)
+
+# Windows 终端默认 GBK 编码，无法输出 emoji/部分中文，强制重配为 UTF-8。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+# Windows 系统通知（Toast）。winotify 为纯 Python、无额外依赖，Win10/11 可用。
+try:
+    from winotify import Notification, audio
+    _HAS_WINOTIFY = True
+except ImportError:
+    _HAS_WINOTIFY = False
+
+
+# ============== 默认配置（可被命令行参数覆盖） ==============
+CINEMA_ID  = "37534"
+POI        = "1153113439"
+MOVIE_NAME = "奥德赛"
+INTERVAL   = 60        # 抓取间隔（秒）
+JITTER     = 5         # 随机抖动 ±秒，避免固定节奏被风控
+TIMEOUT    = 15        # 单次请求超时（秒）
+RETRY      = 2         # 失败重试次数
+API_URL    = "https://m.maoyan.com/ajax/cinemaDetail"
+LOG_DIR    = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+BEEP_ON_NEW = True     # 发现新增场次时弹系统通知（--no-notify 可关闭）
+# ==========================================================
+
+UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
+      "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 "
+      "Mobile/15E148 Safari/604.1")
+
+
+def build_headers(cinema_id, poi):
+    return {
+        "User-Agent": UA,
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+        "Referer": f"https://m.maoyan.com/cinema/{cinema_id}?poi={poi}",
+        "X-Requested-With": "XMLHttpRequest",
+    }
+
+
+def fetch(session, cinema_id, poi):
+    """抓取影院排片数据，返回解析后的 dict；失败重试 RETRY 次。"""
+    params = {"cinemaId": cinema_id, "movieId": 0, "poi": poi}
+    headers = build_headers(cinema_id, poi)
+    last_err = None
+    for attempt in range(1, RETRY + 2):
+        try:
+            resp = session.get(API_URL, params=params, headers=headers,
+                               timeout=TIMEOUT)
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as e:
+            last_err = e
+            if attempt <= RETRY:
+                time.sleep(2 * attempt)
+    raise last_err
+
+
+def extract_movie(data, name):
+    """从 showData.movies 中按名称找到目标影片。返回 (movie_dict, cinema_name)。"""
+    cinema_name = data.get("cinemaData", {}).get("nm", "未知影院")
+    for m in data.get("showData", {}).get("movies", []):
+        if m.get("nm") == name:
+            return m, cinema_name
+    return None, cinema_name
+
+
+def parse_shows(movie):
+    """
+    解析影片排片。
+    返回:
+        dates  : [{showDate, dateShow, sessions:[{tm,lang,tp,hall,seq}]}]  按日期升序
+        seq_set: 所有场次 seqNo 的集合（用于变化检测）
+    """
+    dates = []
+    seq_set = set()
+    for s in movie.get("shows", []):
+        sessions = []
+        for p in s.get("plist", []):
+            sess = {
+                "tm":   p.get("tm", ""),
+                "lang": p.get("lang", ""),
+                "tp":   p.get("tp", ""),
+                "hall": p.get("th", ""),
+                "seq":  p.get("seqNo", ""),
+            }
+            sessions.append(sess)
+            if sess["seq"]:
+                seq_set.add(sess["seq"])
+        dates.append({
+            "showDate": s.get("showDate", ""),
+            "dateShow": s.get("dateShow", ""),
+            "sessions": sessions,
+        })
+    dates.sort(key=lambda x: x["showDate"])
+    return dates, seq_set
+
+
+def diff(prev_dates, prev_seq, curr_dates, curr_seq):
+    """对比上一轮，返回变化信息。"""
+    prev_date_set = {d["showDate"] for d in prev_dates}
+    curr_date_set = {d["showDate"] for d in curr_dates}
+    return {
+        "new_dates": sorted(curr_date_set - prev_date_set),
+        "new_seq":   curr_seq - prev_seq,
+        "gone_seq":  prev_seq - curr_seq,
+    }
+
+
+def render(movie, cinema_name, dates, changes, is_initial, elapsed):
+    """生成终端输出文本。"""
+    L = ["=" * 66]
+    L.append(f"[{datetime.now():%Y-%m-%d %H:%M:%S}]  影院: {cinema_name}")
+    L.append(f"影片: {movie.get('nm')}  (id={movie.get('id')})  "
+             f"抓取耗时: {elapsed:.2f}s")
+    date_str = "  /  ".join(d["showDate"] for d in dates) if dates else "无排片"
+    L.append(f"📺 观影日期（{len(dates)} 个）: {date_str}")
+    L.append("")
+    for d in dates:
+        label = d["dateShow"] or d["showDate"]
+        if not d["sessions"]:
+            L.append(f"  ▸ {label}   (暂无场次)")
+            continue
+        L.append(f"  ▸ {label}   ({len(d['sessions'])} 场)")
+        for s in d["sessions"]:
+            new_flag = "  ★新增" if (not is_initial and s["seq"] in changes["new_seq"]) else ""
+            L.append(f"      {s['tm']:<6} {s['tp']:<8} {s['lang']:<4} {s['hall']}{new_flag}")
+    # 变更摘要
+    if is_initial:
+        L.append("")
+        L.append("ℹ️ 首次抓取，以上为当前排片基线。")
+    else:
+        if changes["new_dates"]:
+            L.append("")
+            L.append("🔔 新增日期: " + "  /  ".join(changes["new_dates"]))
+        if changes["new_seq"]:
+            L.append(f"🔔 新增场次: {len(changes['new_seq'])} 场")
+        if changes["gone_seq"]:
+            L.append(f"⚠️  已下架/售罄场次: {len(changes['gone_seq'])} 场")
+        if not (changes["new_dates"] or changes["new_seq"] or changes["gone_seq"]):
+            L.append("变更: 无")
+    L.append("=" * 66)
+    return "\n".join(L)
+
+
+def write_log(movie, cinema_name, dates, changes):
+    """写入日志（jsonl，按天分文件），便于事后分析。"""
+    os.makedirs(LOG_DIR, exist_ok=True)
+    path = os.path.join(LOG_DIR, f"maoyan_{datetime.now():%Y%m%d}.jsonl")
+    record = {
+        "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "cinema": cinema_name,
+        "movie": movie.get("nm"),
+        "movieId": movie.get("id"),
+        "dates": [d["showDate"] for d in dates],
+        "dateCount": len(dates),
+        "sessions": [{"date": d["showDate"], **s}
+                     for d in dates for s in d["sessions"]],
+        "changes": {
+            "new_dates": changes["new_dates"],
+            "new_seq_count": len(changes["new_seq"]),
+            "gone_seq_count": len(changes["gone_seq"]),
+        },
+    }
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def notify(title, body):
+    """弹 Windows 系统通知（Toast）。winotify 缺失时回退到控制台响铃。"""
+    if not BEEP_ON_NEW:
+        return
+    if _HAS_WINOTIFY:
+        try:
+            toast = Notification(
+                app_id="猫眼排片监控",
+                title=title,
+                msg=body,
+                duration="short",
+            )
+            toast.set_audio(audio.Default, loop=False)
+            toast.show()
+            return
+        except Exception as e:
+            print(f"  (系统通知发送失败，回退响铃: {e})")
+    # 后备：控制台响铃
+    sys.stdout.write("\a")
+    sys.stdout.flush()
+
+
+def monitor_once(session, cinema_id, poi, movie_name, prev_dates, prev_seq, is_initial):
+    """执行一轮抓取。返回 (curr_dates, curr_seq, 是否成功)。"""
+    t0 = time.time()
+    data = fetch(session, cinema_id, poi)
+    elapsed = time.time() - t0
+    movie, cinema_name = extract_movie(data, movie_name)
+    if movie is None:
+        print(f"[{datetime.now():%H:%M:%S}] 未找到影片「{movie_name}」"
+              f"（可能尚未排片或已下映）  耗时 {elapsed:.2f}s")
+        return prev_dates, prev_seq, False
+    dates, seq_set = parse_shows(movie)
+    changes = diff(prev_dates, prev_seq, dates, seq_set)
+    print(render(movie, cinema_name, dates, changes, is_initial, elapsed))
+    write_log(movie, cinema_name, dates, changes)
+    if not is_initial and (changes["new_dates"] or changes["new_seq"]):
+        # 构造通知正文：优先列新增日期，其次列新增场次的时间
+        lines = []
+        if changes["new_dates"]:
+            lines.append("新增日期: " + "、".join(changes["new_dates"]))
+        if changes["new_seq"]:
+            new_times = []
+            for d in dates:
+                for s in d["sessions"]:
+                    if s["seq"] in changes["new_seq"]:
+                        new_times.append(f"{d['showDate'][5:]} {s['tm']}")
+                        if len(new_times) >= 6:
+                            break
+                if len(new_times) >= 6:
+                    break
+            more = "" if len(changes["new_seq"]) <= len(new_times) else f" 等{len(changes['new_seq'])}场"
+            lines.append("新增场次: " + "、".join(new_times) + more)
+        title = f"🔔「{movie_name}」有新排片！"
+        notify(title, "\n".join(lines))
+    return dates, seq_set, True
+
+
+def main(args):
+    os.makedirs(LOG_DIR, exist_ok=True)
+    session = requests.Session()
+    cinema_id, poi, movie_name = args.cinema, args.poi, args.movie
+    interval = args.interval
+
+    print(f"开始监控「{movie_name}」排片")
+    print(f"  影院 ID : {cinema_id}   poi : {poi}")
+    print(f"  抓取间隔: {interval}s（±{JITTER}s 抖动）  超时: {TIMEOUT}s  重试: {RETRY}")
+    print(f"  日志目录: {LOG_DIR}")
+    print(f"  数据源  : {API_URL}")
+    print("-" * 66 + "\n")
+
+    prev_dates, prev_seq, is_initial = [], set(), True
+    round_no = 0
+    while True:
+        round_no += 1
+        try:
+            prev_dates, prev_seq, _ = monitor_once(
+                session, cinema_id, poi, movie_name,
+                prev_dates, prev_seq, is_initial)
+            is_initial = False
+        except Exception as e:
+            print(f"[第{round_no}轮 {datetime.now():%H:%M:%S}] 抓取失败: {e}")
+
+        if args.once:
+            break
+        sleep_sec = max(10, interval + random.randint(-JITTER, JITTER))
+        time.sleep(sleep_sec)
+
+    print("\n完成。")
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="猫眼「奥德赛」排片监控爬虫")
+    p.add_argument("--cinema", default=CINEMA_ID, help=f"影院 ID（默认 {CINEMA_ID}）")
+    p.add_argument("--poi", default=POI, help=f"poi 参数（默认 {POI}）")
+    p.add_argument("--movie", default=MOVIE_NAME, help=f"目标影片名（默认「{MOVIE_NAME}」）")
+    p.add_argument("--interval", type=int, default=INTERVAL, help=f"抓取间隔秒数（默认 {INTERVAL}）")
+    p.add_argument("--once", action="store_true", help="只抓取一次后退出（测试用）")
+    p.add_argument("--no-notify", action="store_true", help="关闭新增场次的系统通知")
+    return p.parse_args()
+
+
+if __name__ == "__main__":
+    try:
+        args = parse_args()
+        if args.no_notify:
+            BEEP_ON_NEW = False
+        main(args)
+    except KeyboardInterrupt:
+        print("\n已停止监控。")
