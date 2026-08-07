@@ -4,6 +4,9 @@
 .env.*.local
 *.secret
 
+# ===== 多目标配置（个人监控目标，不入库；targets.json.example 为公开模板）=====
+targets.json
+
 # ===== Python =====
 __pycache__/
 *.py[cod]

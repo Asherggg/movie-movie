@@ -1,22 +1,23 @@
 # -*- coding: utf-8 -*-
 """
-猫眼「奥德赛」排片监控爬虫
+猫眼排片监控爬虫（多影院 + 多影片）
 ================================================================
-目标影院 : MOViE MOViE 影城（前滩太古里店）   cinemaId=37534  poi=1153113439
-目标影片 : 奥德赛
-功能     : 每隔固定时间(默认60秒)抓取一次排片，提取「奥德赛」的观影日期与
-           场次，实时打印 + 写入日志；检测到新增日期/场次时高亮提醒(可响铃)。
-数据源   : 猫眼移动端接口 m.maoyan.com/ajax/cinemaDetail
+功能     : 通过 targets.json 配置多个监控目标（城市+影院+影片），定时抓取
+           排片，提取观影日期与场次；检测新增场次时推送飞书告警，并按周期
+           发送排片简报。也支持单目标命令行模式（向后兼容）。
+数据源   : 猫眼移动端接口
+           - m.maoyan.com/ajax/cinemaList  按城市+影院名解析 cinemaId
+           - m.maoyan.com/ajax/cinemaDetail 按 cinemaId 查排片
            （PC 端 www.maoyan.com 有 403 反爬，移动端接口可用）
 依赖     : requests   (pip install requests)
 
 说明     : 价格字段 sellPr 为猫眼字体加密(stonefont)，难以稳定解密，故本工具
            聚焦「观影日期 + 场次时间/厅/制式/语言」，不显示价格。
 用法     :
-    python main.py                 # 默认每 60 秒抓取一次，循环监控
-    python main.py --interval 30   # 改为每 30 秒
-    python main.py --once          # 只抓一次（测试用）
-    python main.py --movie 奥德赛 --cinema 37534 --poi 1153113439
+    python main.py                         # 读 targets.json 多目标监控
+    python main.py --config my.json        # 指定配置文件
+    python main.py --once                  # 只抓一次（测试用）
+    python main.py --movie 奥德赛 --cinema 37534   # 单目标命令行模式
 """
 
 import argparse
@@ -74,30 +75,57 @@ BRIEF_INTERVAL = int(os.environ.get("BRIEF_INTERVAL", "3600"))
 # risk.log 单文件超过 LOG_RISK_MAX_BYTES 字节则自动轮转（保留1个备份）。
 LOG_RETENTION_DAYS = int(os.environ.get("LOG_RETENTION_DAYS", "30"))
 LOG_RISK_MAX_BYTES  = int(os.environ.get("LOG_RISK_MAX_BYTES", str(5 * 1024 * 1024)))  # 5MB
+
+# 运行时开关（由 main() 根据 CLI 参数设置）
+_NO_BRIEF = False      # --no-brief 时为 True，关闭整点简报
 # ==========================================================
+
+# 猫眼城市名 -> cityId 映射（常用城市；未收录的可直接在 targets.json 填 cityId 数字）。
+# cityId 来源于猫眼，长期稳定。
+CITY_MAP = {
+    "北京": 1, "上海": 10, "深圳": 30, "广州": 20, "杭州": 50,
+    "天津": 40, "武汉": 57, "成都": 59, "重庆": 71, "南京": 55,
+    "苏州": 64, "西安": 42, "长沙": 70, "沈阳": 43, "青岛": 60,
+    "郑州": 131, "大连": 44, "东莞": 32, "宁波": 65, "厦门": 76,
+    "福州": 73, "无锡": 63, "合肥": 58, "昆明": 85, "哈尔滨": 45,
+    "济南": 53, "佛山": 33, "长春": 47, "温州": 66, "石家庄": 41,
+    "南宁": 87, "南昌": 81, "贵阳": 86, "太原": 48, "乌鲁木齐": 95,
+    "呼和浩特": 49, "兰州": 88, "银川": 93, "西宁": 89, "海口": 75,
+    "三亚": 109, "拉萨": 96, "珠海": 84, "中山": 82, "保定": 127,
+}
+
+CINEMA_LIST_URL  = "https://m.maoyan.com/ajax/cinemaList"
+# API_URL（cinemaDetail）已在下方 fetch 中使用，保持兼容
+CONFIG_FILE = "targets.json"   # 默认多目标配置文件名
 
 UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
       "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 "
       "Mobile/15E148 Safari/604.1")
 
 
-def build_headers(cinema_id, poi):
+def build_headers(cinema_id, poi=""):
+    """构建请求头。poi 可选（多目标模式下影院解析时无 poi）。"""
+    referer = (f"https://m.maoyan.com/cinema/{cinema_id}?poi={poi}"
+               if poi else f"https://m.maoyan.com/cinema/{cinema_id}")
     return {
         "User-Agent": UA,
         "Accept": "application/json, text/javascript, */*; q=0.01",
         "Accept-Language": "zh-CN,zh;q=0.9",
-        "Referer": f"https://m.maoyan.com/cinema/{cinema_id}?poi={poi}",
+        "Referer": referer,
         "X-Requested-With": "XMLHttpRequest",
     }
 
 
-def fetch(session, cinema_id, poi):
+def fetch(session, cinema_id, poi=""):
     """抓取影院排片数据，返回解析后的 dict；失败重试 RETRY 次。
 
+    poi 可选；多目标模式下影院由名称解析得到，仅传 cinemaId 即可。
     风控检测：猫眼被风控时通常返回 HTTP 403、空 showData、或 HTML 验证页。
     命中时打印风控日志并抛出异常，由调用方决定是否进入退避等待。
     """
-    params = {"cinemaId": cinema_id, "movieId": 0, "poi": poi}
+    params = {"cinemaId": cinema_id, "movieId": 0}
+    if poi:
+        params["poi"] = poi
     headers = build_headers(cinema_id, poi)
     last_err = None
     for attempt in range(1, RETRY + 2):
@@ -147,6 +175,68 @@ def fetch(session, cinema_id, poi):
             if attempt <= RETRY:
                 time.sleep(2 * attempt)
     raise last_err
+
+
+def resolve_city_id(city):
+    """城市名 -> cityId。city 已是数字则直接返回；名称查 CITY_MAP，未命中返回 None。"""
+    if isinstance(city, int):
+        return city
+    s = str(city).strip()
+    if s.isdigit():
+        return int(s)
+    return CITY_MAP.get(s)
+
+
+def resolve_cinema_id(session, city_id, cinema_name):
+    """通过城市影院列表接口分页查找匹配影院名，返回 (cinemaId, 完整影院名)。
+
+    影院名采用包含匹配（cinema_name 是 cinema 实际名称的子串即命中）。
+    匹配到多个时取第一个并警告；查不到返回 (None, None)。
+    """
+    matched = []
+    for offset in range(0, 1000, 20):   # 最多翻 50 页 = 1000 家
+        try:
+            params = {
+                "day": datetime.now().strftime("%Y-%m-%d"),
+                "offset": offset, "limit": 20,
+                "districtId": -1, "lineId": -1, "hallType": -1,
+                "brandId": -1, "serviceId": -1, "areaId": -1,
+                "stationId": -1, "item": "", "updateShowDay": "true",
+                "reqId": 0, "cityId": city_id,
+            }
+            resp = session.get(CINEMA_LIST_URL, params=params,
+                               headers={"User-Agent": UA,
+                                        "Referer": "https://m.maoyan.com/cinemas",
+                                        "X-Requested-With": "XMLHttpRequest"},
+                               timeout=TIMEOUT)
+            data = resp.json()
+        except Exception:
+            break
+        cinemas = data.get("cinemas", [])
+        if not cinemas:
+            break
+        for c in cinemas:
+            if cinema_name in c.get("nm", ""):
+                matched.append((c["id"], c["nm"]))
+        if not data.get("paging", {}).get("hasMore"):
+            break
+        time.sleep(0.3)   # 翻页间短暂停顿，避免过快
+    if not matched:
+        return None, None
+    if len(matched) > 1:
+        print(f"  ⚠️  影院名「{cinema_name}」匹配到 {len(matched)} 家，"
+              f"取第一个：{matched[0][1]}（其余：{[m[1] for m in matched[1:3]]}）")
+    return matched[0]
+
+
+def load_config(path):
+    """加载 targets.json 多目标配置。返回 dict，至少含 targets 列表。"""
+    with open(path, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    targets = cfg.get("targets", [])
+    if not isinstance(targets, list) or not targets:
+        raise ValueError(f"配置文件 {path} 中 targets 为空或格式错误")
+    return cfg
 
 
 def _log_risk(kind, status_code, snippet):
@@ -219,10 +309,11 @@ def diff(prev_dates, prev_seq, curr_dates, curr_seq):
     }
 
 
-def render(movie, cinema_name, dates, changes, is_initial, elapsed):
-    """生成终端输出文本。"""
+def render(movie, cinema_name, dates, changes, is_initial, elapsed, location=""):
+    """生成终端输出文本。location 为「城市·影院简称」用于多目标区分。"""
+    loc_tag = f"  [{location}]" if location else ""
     L = ["=" * 66]
-    L.append(f"[{datetime.now():%Y-%m-%d %H:%M:%S}]  影院: {cinema_name}")
+    L.append(f"[{datetime.now():%Y-%m-%d %H:%M:%S}]  影院: {cinema_name}{loc_tag}")
     L.append(f"影片: {movie.get('nm')}  (id={movie.get('id')})  "
              f"抓取耗时: {elapsed:.2f}s")
     date_str = "  /  ".join(d["showDate"] for d in dates) if dates else "无排片"
@@ -255,13 +346,15 @@ def render(movie, cinema_name, dates, changes, is_initial, elapsed):
     return "\n".join(L)
 
 
-def write_log(movie, cinema_name, dates, changes):
-    """写入日志（jsonl，按天分文件），便于事后分析。"""
+def write_log(movie, cinema_name, dates, changes, cinema_id=""):
+    """写入日志（jsonl，按天分文件）。多目标时文件名含 cinema_id 以区分。"""
     os.makedirs(LOG_DIR, exist_ok=True)
-    path = os.path.join(LOG_DIR, f"maoyan_{datetime.now():%Y%m%d}.jsonl")
+    suffix = f"_{cinema_id}" if cinema_id else ""
+    path = os.path.join(LOG_DIR, f"maoyan{suffix}_{datetime.now():%Y%m%d}.jsonl")
     record = {
         "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "cinema": cinema_name,
+        "cinemaId": cinema_id,
         "movie": movie.get("nm"),
         "movieId": movie.get("id"),
         "dates": [d["showDate"] for d in dates],
@@ -279,22 +372,30 @@ def write_log(movie, cinema_name, dates, changes):
 
 
 def cleanup_old_logs():
-    """启动时清理 logs/ 下超过 LOG_RETENTION_DAYS 天的 maoyan_*.jsonl 文件。
+    """启动时清理 logs/ 下超过 LOG_RETENTION_DAYS 天的排片快照 jsonl 文件。
 
-    risk.log 由 _log_risk 按大小轮转，此处不处理；仅清理按天分的排片快照。
+    文件名格式：maoyan_YYYYMMDD.jsonl 或 maoyan_{cinemaId}_YYYYMMDD.jsonl。
+    risk.log 由 _log_risk 按大小轮转，此处不处理。
     """
     if LOG_RETENTION_DAYS <= 0:
         return  # <=0 表示不清理
     import glob
     cutoff = time.time() - LOG_RETENTION_DAYS * 86400
     removed = 0
-    for f in glob.glob(os.path.join(LOG_DIR, "maoyan_*.jsonl")):
-        try:
-            if os.path.getmtime(f) < cutoff:
-                os.remove(f)
-                removed += 1
-        except OSError:
-            pass
+    # 匹配 maoyan_*.jsonl（单目标）与 maoyan_{id}_*.jsonl（多目标）
+    patterns = ["maoyan_*.jsonl", "maoyan_*_*.jsonl"]
+    seen = set()
+    for pat in patterns:
+        for f in glob.glob(os.path.join(LOG_DIR, pat)):
+            if f in seen:
+                continue
+            seen.add(f)
+            try:
+                if os.path.getmtime(f) < cutoff:
+                    os.remove(f)
+                    removed += 1
+            except OSError:
+                pass
     if removed:
         print(f"  🧹 已清理 {removed} 个超过 {LOG_RETENTION_DAYS} 天的旧日志文件")
 
@@ -357,11 +458,12 @@ def _feishu_post(payload):
         return False
 
 
-def send_feishu(movie_name, cinema_name, changes, dates):
+def send_feishu(movie_name, cinema_name, changes, dates, location=""):
     """新增场次告警卡片。未配置 Webhook 则跳过；失败不中断监控。"""
     if not FEISHU_WEBHOOK:
         return False
-    lines = [f"**影院**：{cinema_name}", f"**影片**：{movie_name}"]
+    loc_tag = f"（{location}）" if location else ""
+    lines = [f"**影院**：{cinema_name}{loc_tag}", f"**影片**：{movie_name}"]
     if changes["new_dates"]:
         lines.append(f"**新增日期**：{'、'.join(changes['new_dates'])}")
     if changes["new_seq"]:
@@ -400,12 +502,13 @@ def send_feishu(movie_name, cinema_name, changes, dates):
     return _feishu_post(payload)
 
 
-def send_brief(movie_name, cinema_name, dates):
+def send_brief(movie_name, cinema_name, dates, location=""):
     """整点简报卡片：发送当前完整排片快照。"""
     if not FEISHU_WEBHOOK:
         return False
+    loc_tag = f"（{location}）" if location else ""
     total = sum(len(d["sessions"]) for d in dates)
-    lines = [f"**影院**：{cinema_name}", f"**影片**：{movie_name}",
+    lines = [f"**影院**：{cinema_name}{loc_tag}", f"**影片**：{movie_name}",
              f"**观影日期**：{len(dates)} 个　**总场次**：{total} 场",
              f"**更新时间**：{datetime.now():%Y-%m-%d %H:%M}"]
     if not dates:
@@ -439,26 +542,59 @@ def send_brief(movie_name, cinema_name, dates):
     return _feishu_post(payload)
 
 
-def monitor_once(session, cinema_id, poi, movie_name, prev_dates, prev_seq, is_initial):
-    """执行一轮抓取。
+class Target:
+    """一个监控目标的状态。多目标模式下每个目标独立维护。"""
+    def __init__(self, city, cinema_name, movie_name, cinema_id="", poi=""):
+        self.city = city                  # 城市名或 cityId（原始配置值）
+        self.cinema_name_cfg = cinema_name  # 配置的影院名（用于解析/显示）
+        self.movie_name = movie_name
+        self.cinema_id = str(cinema_id) if cinema_id else ""
+        self.poi = poi or ""
+        self.cinema_name = ""             # 实际影院全名（抓取后填充）
+        # 运行时状态
+        self.prev_dates = []
+        self.prev_seq = set()
+        self.is_initial = True
+        self.last_brief_ts = 0.0
 
-    返回 (curr_dates, curr_seq, 是否成功, cinema_name)。
-    cinema_name / dates 供主循环在整点发简报复用，避免重复抓取。
+    @property
+    def location(self):
+        """用于通知/日志的来源标注：城市·影院简称。"""
+        city = self.city if isinstance(self.city, str) else ""
+        short = self.cinema_name or self.cinema_name_cfg
+        if city and short:
+            return f"{city}·{short}"
+        return short or city
+
+    @property
+    def label(self):
+        """终端显示用的简短标签。"""
+        return f"{self.movie_name}@{self.cinema_name or self.cinema_name_cfg}"
+
+
+def monitor_once(session, target):
+    """对单个 target 执行一轮抓取。
+
+    成功时更新 target.prev_dates / prev_seq / is_initial / cinema_name，
+    返回 (是否成功, 是否触发简报)。
     """
     t0 = time.time()
-    data = fetch(session, cinema_id, poi)
+    data = fetch(session, target.cinema_id, target.poi)
     elapsed = time.time() - t0
-    movie, cinema_name = extract_movie(data, movie_name)
+    movie, cinema_name = extract_movie(data, target.movie_name)
+    target.cinema_name = cinema_name
     if movie is None:
-        print(f"[{datetime.now():%H:%M:%S}] 未找到影片「{movie_name}」"
-              f"（可能尚未排片或已下映）  耗时 {elapsed:.2f}s")
-        return prev_dates, prev_seq, False, cinema_name
+        print(f"[{datetime.now():%H:%M:%S}] [{target.label}] 未找到影片"
+              f"「{target.movie_name}」（可能尚未排片或已下映）  耗时 {elapsed:.2f}s")
+        return False, False
     dates, seq_set = parse_shows(movie)
-    changes = diff(prev_dates, prev_seq, dates, seq_set)
-    print(render(movie, cinema_name, dates, changes, is_initial, elapsed))
-    write_log(movie, cinema_name, dates, changes)
-    if not is_initial and (changes["new_dates"] or changes["new_seq"]):
-        # 构造通知正文：优先列新增日期，其次列新增场次的时间
+    changes = diff(target.prev_dates, target.prev_seq, dates, seq_set)
+    print(render(movie, cinema_name, dates, changes, target.is_initial, elapsed,
+                 target.location))
+    write_log(movie, cinema_name, dates, changes, target.cinema_id)
+    triggered = False
+    if not target.is_initial and (changes["new_dates"] or changes["new_seq"]):
+        # 构造桌面通知正文
         lines = []
         if changes["new_dates"]:
             lines.append("新增日期: " + "、".join(changes["new_dates"]))
@@ -474,21 +610,78 @@ def monitor_once(session, cinema_id, poi, movie_name, prev_dates, prev_seq, is_i
                     break
             more = "" if len(changes["new_seq"]) <= len(new_times) else f" 等{len(changes['new_seq'])}场"
             lines.append("新增场次: " + "、".join(new_times) + more)
-        title = f"🔔「{movie_name}」有新排片！"
+        title = f"🔔「{target.movie_name}」有新排片！"
         notify(title, "\n".join(lines))
-        send_feishu(movie_name, cinema_name, changes, dates)
-    return dates, seq_set, True, cinema_name
+        send_feishu(target.movie_name, cinema_name, changes, dates, target.location)
+    # 更新状态
+    target.prev_dates = dates
+    target.prev_seq = seq_set
+    target.is_initial = False
+    # 简报判定
+    if FEISHU_WEBHOOK and not _NO_BRIEF:
+        now_ts = time.time()
+        if now_ts - target.last_brief_ts >= BRIEF_INTERVAL:
+            triggered = True
+    return True, triggered
+
+
+def _init_targets(args, session):
+    """根据 args 构建监控目标列表。
+
+    优先级：--config 指定的 targets.json > 默认 targets.json（若存在）>
+            CLI 单目标参数（--cinema/--movie，向后兼容）。
+    返回 (targets_list, interval)。
+    """
+    config_path = args.config
+    # 未显式指定 --config 时，若工作目录存在 targets.json 则自动使用
+    if config_path is None and os.path.exists(CONFIG_FILE):
+        config_path = CONFIG_FILE
+
+    if config_path:
+        cfg = load_config(config_path)
+        targets = []
+        for t in cfg.get("targets", []):
+            city = t.get("city")
+            cinema_name = t.get("cinema", "")
+            movie_name = t.get("movie", "")
+            cinema_id = t.get("cinema_id", "")
+            poi = t.get("poi", "")
+            tgt = Target(city, cinema_name, movie_name, cinema_id, poi)
+            # 若无 cinema_id，则按城市+影院名解析
+            if not tgt.cinema_id:
+                city_id = resolve_city_id(city)
+                if city_id is None:
+                    print(f"  ✗ 跳过目标：城市「{city}」不在映射表，"
+                          f"请在 targets.json 直接填 cityId 数字")
+                    continue
+                print(f"  解析影院：{city} / {cinema_name} ...")
+                cid, full = resolve_cinema_id(session, city_id, cinema_name)
+                if cid is None:
+                    print(f"  ✗ 跳过目标：在城市「{city}」未找到影院「{cinema_name}」")
+                    continue
+                tgt.cinema_id = str(cid)
+                tgt.cinema_name = full or cinema_name
+                print(f"  ✓ 已定位：{full}（cinemaId={cid}）")
+            else:
+                print(f"  ✓ 使用配置 cinemaId={tgt.cinema_id}（{cinema_name}）")
+            targets.append(tgt)
+        # JSON 中的全局参数覆盖（仅当 CLI 未显式指定时）
+        interval = cfg.get("interval", args.interval)
+        return targets, interval
+
+    # 单目标 CLI 模式（向后兼容）
+    tgt = Target("上海", "", args.movie, args.cinema, args.poi)
+    tgt.cinema_name = f"cinemaId={args.cinema}"
+    return [tgt], args.interval
 
 
 def main(args):
     os.makedirs(LOG_DIR, exist_ok=True)
     cleanup_old_logs()              # 启动时清理过期日志
     session = requests.Session()
-    cinema_id, poi, movie_name = args.cinema, args.poi, args.movie
-    interval = args.interval
 
     # 飞书配置：命令行 > 环境变量(已读入常量) > 默认空。--no-feishu 可临时关闭。
-    global FEISHU_WEBHOOK, FEISHU_SECRET, FEISHU_AT_ALL, BRIEF_INTERVAL
+    global FEISHU_WEBHOOK, FEISHU_SECRET, FEISHU_AT_ALL, BRIEF_INTERVAL, _NO_BRIEF
     if args.feishu_webhook is not None:
         FEISHU_WEBHOOK = args.feishu_webhook
     if args.feishu_secret is not None:
@@ -499,59 +692,60 @@ def main(args):
         FEISHU_WEBHOOK = ""
     if args.brief_interval != BRIEF_INTERVAL:
         BRIEF_INTERVAL = args.brief_interval
+    if args.no_brief:
+        _NO_BRIEF = True
+
+    print("初始化监控目标...")
+    targets, interval = _init_targets(args, session)
+    if not targets:
+        print("✗ 没有有效的监控目标，退出。")
+        return
 
     feishu_status = "已启用" + ("（@所有人）" if FEISHU_AT_ALL else "") if FEISHU_WEBHOOK else "未配置（--feishu-webhook 设置）"
-    brief_status = f"每 {BRIEF_INTERVAL}s" if (FEISHU_WEBHOOK and not args.no_brief) else "关"
+    brief_status = f"每 {BRIEF_INTERVAL}s" if (FEISHU_WEBHOOK and not _NO_BRIEF) else "关"
 
-    print(f"开始监控「{movie_name}」排片")
-    print(f"  影院 ID : {cinema_id}   poi : {poi}")
+    print(f"\n开始监控，共 {len(targets)} 个目标")
     print(f"  抓取间隔: {interval}s（±{JITTER}s 抖动）  超时: {TIMEOUT}s  重试: {RETRY}")
     print(f"  日志目录: {LOG_DIR}")
-    print(f"  数据源  : {API_URL}")
     print(f"  系统通知: {'开' if BEEP_ON_NEW else '关'}    飞书推送: {feishu_status}")
     print(f"  整点简报: {brief_status}")
+    for i, t in enumerate(targets, 1):
+        print(f"  [{i}] {t.label}  (cinemaId={t.cinema_id})")
     print("-" * 66 + "\n")
 
-    prev_dates, prev_seq, is_initial = [], set(), True
-    cinema_name = ""
     round_no = 0
     risk_streak = 0          # 连续风控失败计数，用于指数退避
-    last_brief_ts = 0.0      # 上次发简报的时间戳；0 表示尚未发过
     while True:
         round_no += 1
-        try:
-            prev_dates, prev_seq, ok, cinema_name = monitor_once(
-                session, cinema_id, poi, movie_name,
-                prev_dates, prev_seq, is_initial)
-            is_initial = False
-            risk_streak = 0   # 成功一轮，重置计数
-            # 整点简报：成功抓取且距上次简报超过 BRIEF_INTERVAL 秒则发送
-            if ok and FEISHU_WEBHOOK and not args.no_brief:
-                now_ts = time.time()
-                if now_ts - last_brief_ts >= BRIEF_INTERVAL:
-                    print(f"[{datetime.now():%H:%M:%S}] 📋 发送整点简报...")
-                    send_brief(movie_name, cinema_name, prev_dates)
-                    last_brief_ts = now_ts
-        except Exception as e:
-            msg = str(e)
-            is_risk = msg.startswith("[风控]")
-            if is_risk:
-                risk_streak += 1
-                # 连续风控时指数退避：1轮×60s, 2轮×120s... 最多 10 分钟
-                backoff = min(600, risk_streak * 60)
-                print(f"[第{round_no}轮 {datetime.now():%H:%M:%S}] {msg}")
-                print(f"  ⚠️  连续第 {risk_streak} 次风控，"
-                      f"退避 {backoff}s 后再试（详见 logs/risk.log）")
-            else:
-                risk_streak = 0
-                print(f"[第{round_no}轮 {datetime.now():%H:%M:%S}] 抓取失败: {e}")
+        round_risk = False
+        for target in targets:
+            try:
+                ok, brief_due = monitor_once(session, target)
+                risk_streak = 0   # 任一目标成功即重置（保守起见按整体）
+                if ok and brief_due:
+                    print(f"[{datetime.now():%H:%M:%S}] 📋 [{target.label}] 发送整点简报...")
+                    send_brief(target.movie_name, target.cinema_name,
+                               target.prev_dates, target.location)
+                    target.last_brief_ts = time.time()
+            except Exception as e:
+                msg = str(e)
+                if msg.startswith("[风控]"):
+                    round_risk = True
+                    print(f"[第{round_no}轮 {datetime.now():%H:%M:%S}] [{target.label}] {msg}")
+                else:
+                    print(f"[第{round_no}轮 {datetime.now():%H:%M:%S}] [{target.label}] 抓取失败: {e}")
 
         if args.once:
             break
-        # 风控退避优先；否则正常间隔 + 抖动
-        if risk_streak > 0:
-            time.sleep(min(600, risk_streak * 60))
+
+        if round_risk:
+            risk_streak += 1
+            backoff = min(600, risk_streak * 60)
+            print(f"  ⚠️  本轮触发风控，连续第 {risk_streak} 次，"
+                  f"退避 {backoff}s 后再试（详见 logs/risk.log）")
+            time.sleep(backoff)
         else:
+            risk_streak = 0
             sleep_sec = max(10, interval + random.randint(-JITTER, JITTER))
             time.sleep(sleep_sec)
 
@@ -559,10 +753,13 @@ def main(args):
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="猫眼「奥德赛」排片监控爬虫")
-    p.add_argument("--cinema", default=CINEMA_ID, help=f"影院 ID（默认 {CINEMA_ID}）")
-    p.add_argument("--poi", default=POI, help=f"poi 参数（默认 {POI}）")
-    p.add_argument("--movie", default=MOVIE_NAME, help=f"目标影片名（默认「{MOVIE_NAME}」）")
+    p = argparse.ArgumentParser(description="猫眼排片监控爬虫（多影院+多影片）")
+    p.add_argument("--config", default=None,
+                   help="多目标配置文件 targets.json（默认自动检测当前目录）")
+    # 单目标 CLI 模式（无 targets.json 时使用，向后兼容）
+    p.add_argument("--cinema", default=CINEMA_ID, help=f"影院 ID（单目标模式，默认 {CINEMA_ID}）")
+    p.add_argument("--poi", default=POI, help=f"poi 参数（单目标模式，默认 {POI}）")
+    p.add_argument("--movie", default=MOVIE_NAME, help=f"目标影片名（单目标模式，默认「{MOVIE_NAME}」）")
     p.add_argument("--interval", type=int, default=INTERVAL, help=f"抓取间隔秒数（默认 {INTERVAL}）")
     p.add_argument("--once", action="store_true", help="只抓取一次后退出（测试用）")
     p.add_argument("--no-notify", action="store_true", help="关闭新增场次的系统通知")

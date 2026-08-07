@@ -1,0 +1,22 @@
+{
+  "_comment": "监控目标配置文件。复制为 targets.json 后编辑：cp targets.json.example targets.json",
+
+  "targets": [
+    {
+      "city": "上海",
+      "cinema": "MOViE MOViE 影城（前滩太古里店）",
+      "movie": "奥德赛"
+    },
+    {
+      "_comment": "城市也可直接填 cityId 数字，绕过名称映射",
+      "city": 10,
+      "cinema": "CGV影城（合生汇店）",
+      "movie": "奥德赛"
+    }
+  ],
+
+  "_comment_global": "以下为全局参数，均可省略（省略则用 .env / 默认值）",
+  "interval": 10,
+  "brief_interval": 3600,
+  "log_retention_days": 30
+}

@@ -1,39 +1,56 @@
-# 猫眼「奥德赛」排片监控
+# 猫眼排片监控
 
-> 每 N 秒抓取一次猫眼影院排片，监控目标影片的新增场次，触发时推送 **飞书群聊通知** + **Windows 桌面通知**，并写入日志。支持 Docker 一键部署到轻量云服务器。
+> 通过 `targets.json` 配置多个监控目标（**城市 + 影院 + 影片**），定时抓取猫眼排片，监控新增场次，触发时推送 **飞书群聊通知** + **Windows 桌面通知**，并按周期发送排片简报。支持 Docker 一键部署到轻量云服务器。
 
 ## 功能特性
 
-- 🎬 **排片监控**：定时抓取指定影院的排片数据，提取目标影片的观影日期与场次
-- 📨 **飞书群聊提醒**：检测到新增日期/场次时，推送交互卡片到飞书群（支持 @所有人、签名校验）
+- 🎬 **多目标监控**：一份配置同时监控多个影院的多部影片，各自独立检测
+- 🔍 **影院自动定位**：配置填城市+影院名，程序自动通过猫眼接口解析 cinemaId
+- 📨 **飞书群聊提醒**：新增场次实时告警 + 每小时排片简报（支持 @所有人、签名校验）
 - 🔔 **桌面通知**：Windows 下弹 Toast 通知（服务器端自动降级，仅靠飞书）
 - 🛡️ **风控检测**：自动识别 403 / 验证码页 / 静默拦截等风控信号，输出日志并指数退避
-- 📝 **日志持久化**：按天记录排片快照（JSONL）+ 独立风控日志
+- 📝 **日志持久化**：按天+影院记录排片快照（JSONL）+ 独立风控日志，自动清理过期
 - 🐳 **Docker 部署**：一键容器化，开机自启、日志卷持久化
 
 ## 快速开始
 
-### 本地运行
+### 1. 配置监控目标
+
+复制配置模板并编辑：
 
 ```bash
-# 1. 安装依赖
-pip install -r requirements.txt
+cp targets.json.example targets.json
+vi targets.json
+```
 
-# 2. 配置飞书通知（复制模板并填入你的密钥）
+```json
+{
+  "targets": [
+    { "city": "上海", "cinema": "MOViE MOViE", "movie": "奥德赛" },
+    { "city": "北京", "cinema": "CGV影城（合生汇店）", "movie": "奥德赛" }
+  ]
+}
+```
+
+- `city`：城市中文名（见内置映射）或直接填 cityId 数字
+- `cinema`：影院名（支持模糊匹配，如填"MOViE MOViE"即可匹配全称）
+- `movie`：影片名（精确匹配）
+
+### 2. 配置飞书通知
+
+```bash
 cp .env.example .env
-#   编辑 .env 填入 FEISHU_WEBHOOK / FEISHU_SECRET
+vi .env     # 填入 FEISHU_WEBHOOK / FEISHU_SECRET
+```
 
-# 3. 直接运行（需先设置环境变量，或见下文 Docker 方式）
-#    Windows PowerShell:
-$env:FEISHU_WEBHOOK="https://open.feishu.cn/open-apis/bot/v2/hook/your-token"
-$env:FEISHU_SECRET="your-secret"
-python main.py
+### 3. 运行
 
-#    Linux/macOS:
-export FEISHU_WEBHOOK="https://open.feishu.cn/open-apis/bot/v2/hook/your-token"
-export FEISHU_SECRET="your-secret"
+```bash
+pip install -r requirements.txt
 python main.py
 ```
+
+> 不配置 targets.json 时，回退到单目标 CLI 模式（`--cinema 37534 --movie 奥德赛`），向后兼容。
 
 ### Docker 部署（推荐用于云服务器）
 
@@ -43,21 +60,23 @@ python main.py
 # 服务器上
 git clone https://gitee.com/perbright/movie-movie.git
 cd movie-movie
-cp .env.example .env && vi .env     # 填入飞书密钥
+cp .env.example .env && vi .env             # 填入飞书密钥
+cp targets.json.example targets.json && vi targets.json  # 配置监控目标
 docker compose up -d --build
-docker logs -f movie-movie           # 查看日志
+docker logs -f movie-movie                   # 查看日志
 ```
 
-> ⚠️ 国内服务器若构建时报 `python:3.12-slim: not found`，是 Docker Hub 被墙。Dockerfile 已默认用华为云镜像源；如仍失败，按 [DEPLOY.md 第5节](DEPLOY.md#5-常见问题) 配置镜像加速器或切换 FROM 源。
+> ⚠️ 国内服务器若构建时报 `python:3.12-slim: not found`，是 Docker Hub 被墙。按 [DEPLOY.md 第5节](DEPLOY.md#5-常见问题) 配置镜像加速器或手动拉取镜像。
 
 ## 命令行参数
 
 ```bash
 python main.py [选项]
 
-  --cinema ID         影院 ID（默认 37534，MOViE MOViE 前滩太古里店）
-  --poi POI           poi 参数（默认 1153113439）
-  --movie NAME        目标影片名（默认「奥德赛」）
+  --config FILE       多目标配置文件（默认自动检测当前目录 targets.json）
+  --cinema ID         影院 ID（单目标模式，默认 37534）
+  --poi POI           poi 参数（单目标模式）
+  --movie NAME        目标影片名（单目标模式，默认「奥德赛」）
   --interval N        抓取间隔秒数（默认 10）
   --once              只抓一次后退出（测试用）
   --no-notify         关闭 Windows 桌面通知
@@ -108,9 +127,9 @@ python main.py [选项]
 
 | 文件 | 内容 | 限制机制 |
 |------|------|---------|
-| `logs/maoyan_YYYYMMDD.jsonl` | 每轮排片快照（日期/场次/变更摘要），按天分文件 | 启动时清理超过 `LOG_RETENTION_DAYS` 天的旧文件（默认 30 天） |
+| `logs/maoyan_{cinemaId}_YYYYMMDD.jsonl` | 每轮排片快照（按影院+天分文件） | 启动时清理超过 `LOG_RETENTION_DAYS` 天的旧文件（默认 30 天） |
 | `logs/risk.log` | 风控事件记录 | 单文件超 `LOG_RISK_MAX_BYTES`（默认 5MB）自动轮转为 `risk.log.1` |
-| Docker stdout | `docker logs` 输出 | docker-compose 限制 10MB×3 文件轮转（最多 30MB） |
+| Docker stdout | `docker logs` 输出 | docker-compose 限制单文件 10MB |
 
 三层限制确保长期运行不会撑满磁盘。相关配置见 [.env.example](.env.example)。
 
@@ -118,7 +137,9 @@ python main.py [选项]
 
 ```
 movie-movie/
-├── main.py              # 主程序
+├── main.py              # 主程序（多目标监控）
+├── targets.json.example # 多目标配置模板（公开）
+├── targets.json         # 真实监控目标（gitignore，不入库）
 ├── requirements.txt     # Python 依赖
 ├── Dockerfile           # Docker 镜像
 ├── docker-compose.yml   # 编排配置
@@ -132,7 +153,12 @@ movie-movie/
 
 ## 技术说明
 
-- **数据源**：猫眼移动端接口 `m.maoyan.com/ajax/cinemaDetail`（PC 端有 403 反爬，移动端可用）
+- **数据源**：猫眼移动端接口
+  - `m.maoyan.com/ajax/cinemaList` 按"城市+影院名"解析 cinemaId
+  - `m.maoyan.com/ajax/cinemaDetail` 按 cinemaId 查排片
+  - （PC 端 www.maoyan.com 有 403 反爬，移动端可用）
+- **城市映射**：内置约 50 个常用城市的 cityId 映射；未收录城市可在配置中直接填 cityId 数字
+- **影院匹配**：影院名采用包含匹配，匹配多个时取第一个并警告；也可在配置直接填 `cinema_id` 跳过解析
 - **价格字段**：猫眼价格经字体加密（stonefont），难以稳定解密，故本工具聚焦"日期 + 场次时间/厅/制式/语言"
 - **变化检测**：用场次唯一号 `seqNo` 集合对比前后两轮，精准识别新增/下架
 
