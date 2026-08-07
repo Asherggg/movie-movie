@@ -83,7 +83,11 @@ def build_headers(cinema_id, poi):
 
 
 def fetch(session, cinema_id, poi):
-    """抓取影院排片数据，返回解析后的 dict；失败重试 RETRY 次。"""
+    """抓取影院排片数据，返回解析后的 dict；失败重试 RETRY 次。
+
+    风控检测：猫眼被风控时通常返回 HTTP 403、空 showData、或 HTML 验证页。
+    命中时打印风控日志并抛出异常，由调用方决定是否进入退避等待。
+    """
     params = {"cinemaId": cinema_id, "movieId": 0, "poi": poi}
     headers = build_headers(cinema_id, poi)
     last_err = None
@@ -91,13 +95,62 @@ def fetch(session, cinema_id, poi):
         try:
             resp = session.get(API_URL, params=params, headers=headers,
                                timeout=TIMEOUT)
-            resp.raise_for_status()
-            return resp.json()
-        except Exception as e:
+            # --- 风控信号1：HTTP 403 / 其它非 2xx ---
+            if resp.status_code == 403:
+                msg = (f"[风控] 猫眼返回 403 Forbidden - 疑似触发访问频率限制。"
+                       f"当前状态码={resp.status_code}")
+                print(msg)
+                _log_risk("403_forbidden", resp.status_code, resp.text[:300])
+                last_err = RuntimeError(msg)
+            elif resp.status_code >= 400:
+                msg = f"[风控] HTTP 异常: {resp.status_code}"
+                print(msg)
+                _log_risk("http_error", resp.status_code, resp.text[:300])
+                last_err = RuntimeError(msg)
+            else:
+                # --- 解析 JSON ---
+                try:
+                    data = resp.json()
+                except ValueError:
+                    # --- 风控信号2：返回 HTML 验证页而非 JSON ---
+                    msg = "[风控] 返回内容非 JSON（疑似验证码/滑块页）"
+                    print(msg)
+                    _log_risk("non_json", resp.status_code, resp.text[:300])
+                    last_err = RuntimeError(msg)
+                else:
+                    # --- 风控信号3：JSON 正常但缺 showData（被静默拦截）---
+                    if "showData" not in data:
+                        msg = f"[风控] 响应缺少 showData 字段（疑似被静默拦截）: {str(data)[:200]}"
+                        print(msg)
+                        _log_risk("missing_showdata", resp.status_code,
+                                  json.dumps(data, ensure_ascii=False)[:300])
+                        last_err = RuntimeError(msg)
+                    else:
+                        return data
+            # 命中风控或异常，退避后重试
+            if attempt <= RETRY:
+                backoff = 3 * attempt       # 命中风控后等更久一点
+                print(f"  → 退避 {backoff}s 后重试（第 {attempt}/{RETRY} 次）")
+                time.sleep(backoff)
+        except requests.RequestException as e:
+            # 网络层异常（超时/连接错误），不算风控
             last_err = e
             if attempt <= RETRY:
                 time.sleep(2 * attempt)
     raise last_err
+
+
+def _log_risk(kind, status_code, snippet):
+    """将风控事件追加到 logs/risk.log，便于事后排查。"""
+    os.makedirs(LOG_DIR, exist_ok=True)
+    path = os.path.join(LOG_DIR, "risk.log")
+    line = (f"[{datetime.now():%Y-%m-%d %H:%M:%S}] kind={kind} "
+            f"status={status_code} snippet={snippet!r}\n")
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        pass
 
 
 def extract_movie(data, name):
@@ -375,6 +428,7 @@ def main(args):
 
     prev_dates, prev_seq, is_initial = [], set(), True
     round_no = 0
+    risk_streak = 0          # 连续风控失败计数，用于指数退避
     while True:
         round_no += 1
         try:
@@ -382,13 +436,29 @@ def main(args):
                 session, cinema_id, poi, movie_name,
                 prev_dates, prev_seq, is_initial)
             is_initial = False
+            risk_streak = 0   # 成功一轮，重置计数
         except Exception as e:
-            print(f"[第{round_no}轮 {datetime.now():%H:%M:%S}] 抓取失败: {e}")
+            msg = str(e)
+            is_risk = msg.startswith("[风控]")
+            if is_risk:
+                risk_streak += 1
+                # 连续风控时指数退避：1轮×60s, 2轮×120s... 最多 10 分钟
+                backoff = min(600, risk_streak * 60)
+                print(f"[第{round_no}轮 {datetime.now():%H:%M:%S}] {msg}")
+                print(f"  ⚠️  连续第 {risk_streak} 次风控，"
+                      f"退避 {backoff}s 后再试（详见 logs/risk.log）")
+            else:
+                risk_streak = 0
+                print(f"[第{round_no}轮 {datetime.now():%H:%M:%S}] 抓取失败: {e}")
 
         if args.once:
             break
-        sleep_sec = max(10, interval + random.randint(-JITTER, JITTER))
-        time.sleep(sleep_sec)
+        # 风控退避优先；否则正常间隔 + 抖动
+        if risk_streak > 0:
+            time.sleep(min(600, risk_streak * 60))
+        else:
+            sleep_sec = max(10, interval + random.randint(-JITTER, JITTER))
+            time.sleep(sleep_sec)
 
     print("\n完成。")
 
