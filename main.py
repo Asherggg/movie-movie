@@ -28,11 +28,30 @@ import sys
 import time
 from datetime import datetime
 
+
+def _load_dotenv(path=".env"):
+    """零依赖加载 .env 文件，注入 os.environ。忽略注释和空行。"""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if "=" in line:
+                    k, _, v = line.partition("=")
+                    k, v = k.strip(), v.strip()
+                    if k and v and k not in os.environ:
+                        os.environ[k] = v
+    except FileNotFoundError:
+        pass   # .env 不存在时静默跳过，依赖自带默认值
+
 try:
     import requests
 except ImportError:
     print("缺少依赖 requests，请先安装:  pip install requests")
     sys.exit(1)
+
+_load_dotenv()   # 启动时加载 .env，注入 os.environ（Docker 下 env_file 也会设置）
 
 # Windows 终端默认 GBK 编码，无法输出 emoji/部分中文，强制重配为 UTF-8。
 for _stream in (sys.stdout, sys.stderr):
