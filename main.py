@@ -763,7 +763,7 @@ def main(args):
             time.sleep(backoff)
         else:
             risk_streak = 0
-            sleep_sec = max(10, interval + random.randint(-JITTER, JITTER))
+            sleep_sec = max(1, interval + random.randint(-JITTER, JITTER))
             time.sleep(sleep_sec)
 
     print("\n完成。")
