@@ -29,8 +29,12 @@ import time
 from datetime import datetime
 
 
-def _load_dotenv(path=".env"):
-    """零依赖加载 .env 文件，注入 os.environ。忽略注释和空行。"""
+def _load_dotenv(path=None):
+    """零依赖加载 .env 文件，注入 os.environ。忽略注释和空行。
+
+    默认查找 main.py 所在目录下的 .env（不依赖 CWD）。"""
+    if path is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
     try:
         with open(path, "r", encoding="utf-8") as f:
             for line in f:
@@ -709,6 +713,8 @@ def main(args):
         interval = args.interval
     else:
         interval = INTERVAL
+    print("interval: {}".format(interval))
+    
     if args.no_brief:
         _NO_BRIEF = True
 
