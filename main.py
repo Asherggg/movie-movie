@@ -72,7 +72,6 @@ except ImportError:
 CINEMA_ID  = "37534"
 POI        = "1153113439"
 MOVIE_NAME = "奥德赛"
-JITTER     = 2         # 随机抖动 ±秒，避免固定节奏被风控
 TIMEOUT    = 15        # 单次请求超时（秒）
 RETRY      = 2         # 失败重试次数
 API_URL    = "https://m.maoyan.com/ajax/cinemaDetail"
@@ -81,6 +80,7 @@ BEEP_ON_NEW = True     # 发现新增场次时弹系统通知（--no-notify 可�
 
 # 以下参数来自 .env 环境变量，命令行 --interval / --brief-interval 可覆盖
 INTERVAL          = int(os.environ.get("INTERVAL", "10"))
+JITTER            = int(os.environ.get("JITTER", "0"))
 BRIEF_INTERVAL    = int(os.environ.get("BRIEF_INTERVAL", "3600"))
 LOG_RETENTION_DAYS = int(os.environ.get("LOG_RETENTION_DAYS", "30"))
 LOG_RISK_MAX_BYTES  = int(os.environ.get("LOG_RISK_MAX_BYTES", str(5 * 1024 * 1024)))
@@ -734,6 +734,7 @@ def main(args):
     risk_streak = 0          # 连续风控失败计数，用于指数退避
     while True:
         round_no += 1
+        t0 = time.time()     # 记录本轮起始时刻，用于精确间隔控制
         round_risk = False
         for target in targets:
             try:
@@ -763,7 +764,9 @@ def main(args):
             time.sleep(backoff)
         else:
             risk_streak = 0
-            sleep_sec = max(1, interval + random.randint(-JITTER, JITTER))
+            elapsed = time.time() - t0
+            jitter = random.randint(-JITTER, JITTER)
+            sleep_sec = max(0, interval - elapsed + jitter)
             time.sleep(sleep_sec)
 
     print("\n完成。")
