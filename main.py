@@ -618,7 +618,7 @@ def monitor_once(session, target):
     target.prev_seq = seq_set
     target.is_initial = False
     # 简报判定
-    if FEISHU_WEBHOOK and not _NO_BRIEF:
+    if FEISHU_WEBHOOK and not _NO_BRIEF and BRIEF_INTERVAL > 0:
         now_ts = time.time()
         if now_ts - target.last_brief_ts >= BRIEF_INTERVAL:
             triggered = True
@@ -702,7 +702,7 @@ def main(args):
         return
 
     feishu_status = "已启用" + ("（@所有人）" if FEISHU_AT_ALL else "") if FEISHU_WEBHOOK else "未配置（--feishu-webhook 设置）"
-    brief_status = f"每 {BRIEF_INTERVAL}s" if (FEISHU_WEBHOOK and not _NO_BRIEF) else "关"
+    brief_status = f"每 {BRIEF_INTERVAL}s" if (FEISHU_WEBHOOK and not _NO_BRIEF and BRIEF_INTERVAL > 0) else "关"
 
     print(f"\n开始监控，共 {len(targets)} 个目标")
     print(f"  抓取间隔: {interval}s（±{JITTER}s 抖动）  超时: {TIMEOUT}s  重试: {RETRY}")
