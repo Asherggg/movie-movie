@@ -53,8 +53,8 @@ except ImportError:
 CINEMA_ID  = "37534"
 POI        = "1153113439"
 MOVIE_NAME = "奥德赛"
-INTERVAL   = 10        # 抓取间隔（秒）
-JITTER     = 5         # 随机抖动 ±秒，避免固定节奏被风控
+INTERVAL   = 5        # 抓取间隔（秒）
+JITTER     = 2         # 随机抖动 ±秒，避免固定节奏被风控
 TIMEOUT    = 15        # 单次请求超时（秒）
 RETRY      = 2         # 失败重试次数
 API_URL    = "https://m.maoyan.com/ajax/cinemaDetail"
@@ -630,7 +630,8 @@ def _init_targets(args, session):
 
     优先级：--config 指定的 targets.json > 默认 targets.json（若存在）>
             CLI 单目标参数（--cinema/--movie，向后兼容）。
-    返回 (targets_list, interval)。
+    返回 (targets_list, interval, brief_interval)。
+    brief_interval 为 None 表示 targets.json 未配置该项，由调用方回退。
     """
     config_path = args.config
     # 未显式指定 --config 时，若工作目录存在 targets.json 则自动使用
@@ -665,14 +666,15 @@ def _init_targets(args, session):
             else:
                 print(f"  ✓ 使用配置 cinemaId={tgt.cinema_id}（{cinema_name}）")
             targets.append(tgt)
-        # JSON 中的全局参数覆盖（仅当 CLI 未显式指定时）
+        # JSON 中的全局参数（仅当 CLI 未显式指定时才用 JSON 的值）
         interval = cfg.get("interval", args.interval)
-        return targets, interval
+        brief_interval = cfg.get("brief_interval", None)
+        return targets, interval, brief_interval
 
     # 单目标 CLI 模式（向后兼容）
     tgt = Target("上海", "", args.movie, args.cinema, args.poi)
     tgt.cinema_name = f"cinemaId={args.cinema}"
-    return [tgt], args.interval
+    return [tgt], args.interval, None
 
 
 def main(args):
@@ -690,16 +692,21 @@ def main(args):
         FEISHU_AT_ALL = True
     if args.no_feishu:
         FEISHU_WEBHOOK = ""
-    if args.brief_interval != BRIEF_INTERVAL:
-        BRIEF_INTERVAL = args.brief_interval
-    if args.no_brief:
-        _NO_BRIEF = True
 
     print("初始化监控目标...")
-    targets, interval = _init_targets(args, session)
+    targets, interval, cfg_brief = _init_targets(args, session)
     if not targets:
         print("✗ 没有有效的监控目标，退出。")
         return
+
+    # 简报间隔优先级：CLI --brief-interval > targets.json 的 brief_interval >
+    #                .env 的 BRIEF_INTERVAL(已读入常量) > 默认 3600
+    if args.brief_interval is not None:
+        BRIEF_INTERVAL = args.brief_interval
+    elif cfg_brief is not None:
+        BRIEF_INTERVAL = cfg_brief
+    if args.no_brief:
+        _NO_BRIEF = True
 
     feishu_status = "已启用" + ("（@所有人）" if FEISHU_AT_ALL else "") if FEISHU_WEBHOOK else "未配置（--feishu-webhook 设置）"
     brief_status = f"每 {BRIEF_INTERVAL}s" if (FEISHU_WEBHOOK and not _NO_BRIEF and BRIEF_INTERVAL > 0) else "关"
@@ -769,7 +776,7 @@ def parse_args():
                    help="飞书签名校验密钥（开启签名时使用，或环境变量 FEISHU_SECRET）")
     p.add_argument("--feishu-at-all", action="store_true", help="飞书推送时 @所有人")
     p.add_argument("--no-feishu", action="store_true", help="临时关闭飞书推送")
-    p.add_argument("--brief-interval", type=int, default=BRIEF_INTERVAL,
+    p.add_argument("--brief-interval", type=int, default=None,
                    help=f"整点简报间隔秒数（默认 {BRIEF_INTERVAL}，即每小时一次）")
     p.add_argument("--no-brief", action="store_true", help="关闭整点简报")
     return p.parse_args()
