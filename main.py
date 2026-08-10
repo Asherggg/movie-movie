@@ -501,7 +501,7 @@ def main(args):
         BRIEF_INTERVAL = args.brief_interval
 
     feishu_status = "已启用" + ("（@所有人）" if FEISHU_AT_ALL else "") if FEISHU_WEBHOOK else "未配置（--feishu-webhook 设置）"
-    brief_status = f"每 {BRIEF_INTERVAL}s" if (FEISHU_WEBHOOK and not args.no_brief) else "关"
+    brief_status = f"每 {BRIEF_INTERVAL}s" if (FEISHU_WEBHOOK and not args.no_brief and BRIEF_INTERVAL > 0) else "关"
 
     print(f"开始监控「{movie_name}」排片")
     print(f"  影院 ID : {cinema_id}   poi : {poi}")
@@ -526,7 +526,7 @@ def main(args):
             is_initial = False
             risk_streak = 0   # 成功一轮，重置计数
             # 整点简报：成功抓取且距上次简报超过 BRIEF_INTERVAL 秒则发送
-            if ok and FEISHU_WEBHOOK and not args.no_brief:
+            if ok and FEISHU_WEBHOOK and not args.no_brief and BRIEF_INTERVAL > 0:
                 now_ts = time.time()
                 if now_ts - last_brief_ts >= BRIEF_INTERVAL:
                     print(f"[{datetime.now():%H:%M:%S}] 📋 发送整点简报...")
