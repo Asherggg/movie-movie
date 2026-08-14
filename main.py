@@ -539,8 +539,8 @@ def send_brief(movie_name, cinema_name, dates, location=""):
                 lines.append(f"▸ {label}（暂无场次）")
                 continue
             times = "、".join(s["tm"] for s in d["sessions"])
-            tp = d["sessions"][0]["tp"] if d["sessions"] else ""
-            lines.append(f"▸ {label}（{len(d['sessions'])}场 {tp}）：{times}")
+            #tp = d["sessions"][0]["tp"] if d["sessions"] else ""
+            lines.append(f"▸ {label}（{len(d['sessions'])}场）：{times}")
     content = "\n".join(lines)
 
     payload = {
@@ -562,13 +562,14 @@ def send_brief(movie_name, cinema_name, dates, location=""):
 
 class Target:
     """一个监控目标的状态。多目标模式下每个目标独立维护。"""
-    def __init__(self, city, cinema_name, movie_name, cinema_id="", poi=""):
+    def __init__(self, city, cinema_name, movie_name, cinema_id="", poi="", notify_tp=None):
         self.city = city                  # 城市名或 cityId（原始配置值）
         self.cinema_name_cfg = cinema_name  # 配置的影院名（用于解析/显示）
         self.movie_name = movie_name
         self.cinema_id = str(cinema_id) if cinema_id else ""
         self.poi = poi or ""
         self.cinema_name = ""             # 实际影院全名（抓取后填充）
+        self.notify_tp = notify_tp        # 仅这些 tp 值触发推送；None/[] 表示全部推送
         # 运行时状态
         self.prev_dates = []
         self.prev_seq = set()
@@ -607,30 +608,43 @@ def monitor_once(session, target):
         return False, False
     dates, seq_set = parse_shows(movie)
     changes = diff(target.prev_dates, target.prev_seq, dates, seq_set)
+
+    # 过滤：按 target.notify_tp 筛选新增场次（None/[] = 全部推送）
+    if target.notify_tp:
+        notify_new_seq = {s["seq"] for d in dates for s in d["sessions"]
+                          if s["seq"] in changes["new_seq"] and s["tp"] in target.notify_tp}
+    else:
+        notify_new_seq = changes["new_seq"]
+    notify_changes = {
+        "new_dates": changes["new_dates"],
+        "new_seq":   notify_new_seq,
+        "gone_seq":  changes["gone_seq"],
+    }
+
     print(render(movie, cinema_name, dates, changes, target.is_initial, elapsed,
                  target.location))
     write_log(movie, cinema_name, dates, changes, target.cinema_id)
     triggered = False
-    if not target.is_initial and (changes["new_dates"] or changes["new_seq"]):
+    if not target.is_initial and (notify_changes["new_dates"] or notify_changes["new_seq"]):
         # 构造桌面通知正文
         lines = []
-        if changes["new_dates"]:
-            lines.append("新增日期: " + "、".join(changes["new_dates"]))
-        if changes["new_seq"]:
+        if notify_changes["new_dates"]:
+            lines.append("新增日期: " + "、".join(notify_changes["new_dates"]))
+        if notify_changes["new_seq"]:
             new_times = []
             for d in dates:
                 for s in d["sessions"]:
-                    if s["seq"] in changes["new_seq"]:
+                    if s["seq"] in notify_changes["new_seq"]:
                         new_times.append(f"{d['showDate'][5:]} {s['tm']}")
                         if len(new_times) >= 6:
                             break
                 if len(new_times) >= 6:
                     break
-            more = "" if len(changes["new_seq"]) <= len(new_times) else f" 等{len(changes['new_seq'])}场"
+            more = "" if len(notify_changes["new_seq"]) <= len(new_times) else f" 等{len(notify_changes['new_seq'])}场"
             lines.append("新增场次: " + "、".join(new_times) + more)
         title = f"🔔「{target.movie_name}」有新排片！"
         notify(title, "\n".join(lines))
-        send_feishu(target.movie_name, cinema_name, changes, dates, target.location)
+        send_feishu(target.movie_name, cinema_name, notify_changes, dates, target.location)
     # 更新状态
     target.prev_dates = dates
     target.prev_seq = seq_set
@@ -665,7 +679,8 @@ def _init_targets(args, session):
             movie_name = t.get("movie", "")
             cinema_id = t.get("cinema_id", "")
             poi = t.get("poi", "")
-            tgt = Target(city, cinema_name, movie_name, cinema_id, poi)
+            notify_tp = t.get("notify_tp", None)
+            tgt = Target(city, cinema_name, movie_name, cinema_id, poi, notify_tp)
             # 若无 cinema_id，则按城市+影院名解析
             if not tgt.cinema_id:
                 city_id = resolve_city_id(city)
