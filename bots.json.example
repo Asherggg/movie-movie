@@ -1,0 +1,16 @@
+{
+  "_comment": "飞书机器人配置文件。复制为 bots.json 后编辑：cp bots.json.example bots.json",
+  "_comment_2": "每个 key 是一个机器人名，targets.json 中通过 bot 字段引用",
+  "_comment_3": "名为 default 的机器人会被未指定 bot 的 target 使用",
+
+  "default": {
+    "webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/your-token-here",
+    "secret": "",
+    "at_all": false
+  },
+  "imax": {
+    "webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/another-token",
+    "secret": "",
+    "at_all": true
+  }
+}

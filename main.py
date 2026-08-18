@@ -89,10 +89,11 @@ BRIEF_INTERVAL    = int(os.environ.get("BRIEF_INTERVAL", "3600"))
 LOG_RETENTION_DAYS = int(os.environ.get("LOG_RETENTION_DAYS", "30"))
 LOG_RISK_MAX_BYTES  = int(os.environ.get("LOG_RISK_MAX_BYTES", str(5 * 1024 * 1024)))
 
-# 飞书群聊提醒（自定义机器人 Webhook）。留空则不推送；也可用 --feishu-webhook 覆盖。
-FEISHU_WEBHOOK = os.environ.get("FEISHU_WEBHOOK", "")
-FEISHU_SECRET  = os.environ.get("FEISHU_SECRET", "")
-FEISHU_AT_ALL  = os.environ.get("FEISHU_AT_ALL", "").lower() in ("1", "true", "yes")
+# 飞书群聊提醒。配置放在 bots.json，每个 target 通过 bot 字段引用机器人名。
+# CLI 单目标模式下可用 --feishu-webhook/--feishu-secret 临时覆盖。
+BOTS_CONFIG = {}          # 启动时由 _load_bots() 填充
+CLI_BOT = None            # CLI --feishu-webhook 传入的临时 bot（dict 或 None）
+FEISHU_AT_ALL = False     # 废弃，保留兼容；由 bot.at_all 替代
 
 # 运行时开关（由 main() 根据 CLI 参数设置）
 _NO_BRIEF = False      # --no-brief 时为 True，关闭整点简报
@@ -114,7 +115,8 @@ CITY_MAP = {
 
 CINEMA_LIST_URL  = "https://m.maoyan.com/ajax/cinemaList"
 # API_URL（cinemaDetail）已在下方 fetch 中使用，保持兼容
-CONFIG_FILE = "targets.json"   # 默认多目标配置文件名
+# 默认多目标配置文件：绝对路径，不依赖 CWD（与 _load_bots/_load_dotenv 一致）
+CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "targets.json")
 
 UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
       "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 "
@@ -255,6 +257,53 @@ def load_config(path):
     if not isinstance(targets, list) or not targets:
         raise ValueError(f"配置文件 {path} 中 targets 为空或格式错误")
     return cfg
+
+
+def _load_bots(path=None):
+    """加载 bots.json 飞书机器人配置。返回 {bot_name: {webhook, secret, at_all}}。
+
+    文件不存在时返回空 dict（飞书推送全部静默跳过）。
+    CLI 模式下若文件不存在，依赖 _resolve_bot 回退到 CLI_BOT。
+    """
+    if path is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bots.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+    # 过滤掉以 _ 开头的注释字段，其余每个 key 就是一个 bot
+    bots = {}
+    for k, v in cfg.items():
+        if k.startswith("_"):
+            continue
+        if isinstance(v, dict) and v.get("webhook"):
+            bots[k] = {
+                "webhook": v.get("webhook", ""),
+                "secret":  v.get("secret", ""),
+                "at_all":  v.get("at_all", False),
+            }
+    return bots
+
+
+def _resolve_bot(target):
+    """根据 target.bot_name 从 BOTS_CONFIG 查找机器人配置。
+
+    bot_name 可以是字符串或列表；返回 bot dict 列表（可能为空）。
+    若未找到任何 bot，回退到 CLI 临时 bot。"""
+    bot_names = target.bot_name
+    if isinstance(bot_names, str):
+        bot_names = [bot_names]
+    if not bot_names:
+        bot_names = ["default"]
+    bots = []
+    for name in bot_names:
+        bot = BOTS_CONFIG.get(name)
+        if bot and bot.get("webhook"):
+            bots.append(bot)
+    if not bots and CLI_BOT and CLI_BOT.get("webhook"):
+        bots.append(CLI_BOT)
+    return bots
 
 
 def _log_risk(kind, status_code, snippet):
@@ -452,14 +501,18 @@ def _feishu_sign(timestamp, secret):
     return base64.b64encode(hmac_code).decode("utf-8")
 
 
-def _feishu_post(payload):
-    """发送飞书卡片，处理签名与响应校验。返回是否成功。"""
-    if FEISHU_SECRET:
+def _feishu_post(payload, bot):
+    """发送飞书卡片，处理签名与响应校验。返回是否成功。
+
+    bot 为 _resolve_bot() 返回的 dict，含 webhook, secret, at_all。"""
+    if not bot or not bot.get("webhook"):
+        return False
+    if bot.get("secret"):
         ts = str(int(time.time()))
         payload["timestamp"] = ts
-        payload["sign"] = _feishu_sign(ts, FEISHU_SECRET)
+        payload["sign"] = _feishu_sign(ts, bot["secret"])
     try:
-        resp = requests.post(FEISHU_WEBHOOK, json=payload, timeout=10,
+        resp = requests.post(bot["webhook"], json=payload, timeout=10,
                              headers={"Content-Type": "application/json"})
         try:
             rj = resp.json()
@@ -476,11 +529,12 @@ def _feishu_post(payload):
         return False
 
 
-def send_feishu(movie_name, cinema_name, changes, dates, location=""):
-    """新增场次告警卡片。未配置 Webhook 则跳过；失败不中断监控。"""
-    if not FEISHU_WEBHOOK:
+def send_feishu(movie_name, cinema_name, changes, dates, bots, location=""):
+    """新增场次告警卡片。bots 为列表；失败不中断监控。"""
+    if not bots:
         return False
     loc_tag = f"（{location}）" if location else ""
+    # 构建公共内容（各机器人一致，仅 @所有人 前缀随机器人不同）
     lines = [f"**影院**：{cinema_name}{loc_tag}", f"**影片**：{movie_name}"]
     if changes["new_dates"]:
         lines.append(f"**新增日期**：{'、'.join(changes['new_dates'])}")
@@ -500,29 +554,36 @@ def send_feishu(movie_name, cinema_name, changes, dates, location=""):
         lines.append("**新增场次**：")
         lines.append("\n".join(sess_lines) + more)
     content = "\n".join(lines)
-    if FEISHU_AT_ALL:
-        content = '<at user_id="all">所有人</at>\n' + content
 
-    payload = {
-        "msg_type": "interactive",
-        "card": {
-            "config": {"wide_screen_mode": True, "enable_forward": True},
-            "header": {
-                "title": {"tag": "plain_text",
-                          "content": f"🔔「{movie_name}」有新排片！"},
-                "template": "orange",
+    results = []
+    for bot in bots:
+        if not bot.get("webhook"):
+            continue
+        if bot.get("at_all"):
+            bot_content = '<at user_id="all">所有人</at>\n' + content
+        else:
+            bot_content = content
+        payload = {
+            "msg_type": "interactive",
+            "card": {
+                "config": {"wide_screen_mode": True, "enable_forward": True},
+                "header": {
+                    "title": {"tag": "plain_text",
+                              "content": f"🔔「{movie_name}」有新排片！"},
+                    "template": "orange",
+                },
+                "elements": [
+                    {"tag": "div", "text": {"tag": "lark_md", "content": bot_content}},
+                ],
             },
-            "elements": [
-                {"tag": "div", "text": {"tag": "lark_md", "content": content}},
-            ],
-        },
-    }
-    return _feishu_post(payload)
+        }
+        results.append(_feishu_post(payload, bot))
+    return any(results)
 
 
-def send_brief(movie_name, cinema_name, dates, location=""):
-    """整点简报卡片：发送当前完整排片快照。"""
-    if not FEISHU_WEBHOOK:
+def send_brief(movie_name, cinema_name, dates, bots, location=""):
+    """整点简报卡片：发送当前完整排片快照。bots 为列表；为空时跳过。"""
+    if not bots:
         return False
     loc_tag = f"（{location}）" if location else ""
     total = sum(len(d["sessions"]) for d in dates)
@@ -539,30 +600,35 @@ def send_brief(movie_name, cinema_name, dates, location=""):
                 lines.append(f"▸ {label}（暂无场次）")
                 continue
             times = "、".join(s["tm"] for s in d["sessions"])
-            #tp = d["sessions"][0]["tp"] if d["sessions"] else ""
             lines.append(f"▸ {label}（{len(d['sessions'])}场）：{times}")
     content = "\n".join(lines)
 
-    payload = {
-        "msg_type": "interactive",
-        "card": {
-            "config": {"wide_screen_mode": True, "enable_forward": True},
-            "header": {
-                "title": {"tag": "plain_text",
-                          "content": f"📋「{movie_name}」排片简报"},
-                "template": "blue",
+    results = []
+    for bot in bots:
+        if not bot.get("webhook"):
+            continue
+        payload = {
+            "msg_type": "interactive",
+            "card": {
+                "config": {"wide_screen_mode": True, "enable_forward": True},
+                "header": {
+                    "title": {"tag": "plain_text",
+                              "content": f"📋「{movie_name}」排片简报"},
+                    "template": "blue",
+                },
+                "elements": [
+                    {"tag": "div", "text": {"tag": "lark_md", "content": content}},
+                ],
             },
-            "elements": [
-                {"tag": "div", "text": {"tag": "lark_md", "content": content}},
-            ],
-        },
-    }
-    return _feishu_post(payload)
+        }
+        results.append(_feishu_post(payload, bot))
+    return any(results)
 
 
 class Target:
     """一个监控目标的状态。多目标模式下每个目标独立维护。"""
-    def __init__(self, city, cinema_name, movie_name, cinema_id="", poi="", notify_tp=None):
+    def __init__(self, city, cinema_name, movie_name, cinema_id="", poi="", notify_tp=None,
+                 bot_name="default"):
         self.city = city                  # 城市名或 cityId（原始配置值）
         self.cinema_name_cfg = cinema_name  # 配置的影院名（用于解析/显示）
         self.movie_name = movie_name
@@ -570,6 +636,7 @@ class Target:
         self.poi = poi or ""
         self.cinema_name = ""             # 实际影院全名（抓取后填充）
         self.notify_tp = notify_tp        # 仅这些 tp 值触发推送；None/[] 表示全部推送
+        self.bot_name = bot_name          # 引用 bots.json 中的机器人名
         # 运行时状态
         self.prev_dates = []
         self.prev_seq = set()
@@ -624,6 +691,7 @@ def monitor_once(session, target):
     print(render(movie, cinema_name, dates, changes, target.is_initial, elapsed,
                  target.location))
     write_log(movie, cinema_name, dates, changes, target.cinema_id)
+    bots = _resolve_bot(target)
     triggered = False
     if not target.is_initial and (notify_changes["new_dates"] or notify_changes["new_seq"]):
         # 构造桌面通知正文
@@ -644,13 +712,13 @@ def monitor_once(session, target):
             lines.append("新增场次: " + "、".join(new_times) + more)
         title = f"🔔「{target.movie_name}」有新排片！"
         notify(title, "\n".join(lines))
-        send_feishu(target.movie_name, cinema_name, notify_changes, dates, target.location)
+        send_feishu(target.movie_name, cinema_name, notify_changes, dates, bots, target.location)
     # 更新状态
     target.prev_dates = dates
     target.prev_seq = seq_set
     target.is_initial = False
     # 简报判定
-    if FEISHU_WEBHOOK and not _NO_BRIEF and BRIEF_INTERVAL > 0:
+    if bots and not _NO_BRIEF and BRIEF_INTERVAL > 0:
         now_ts = time.time()
         if now_ts - target.last_brief_ts >= BRIEF_INTERVAL:
             triggered = True
@@ -680,7 +748,8 @@ def _init_targets(args, session):
             cinema_id = t.get("cinema_id", "")
             poi = t.get("poi", "")
             notify_tp = t.get("notify_tp", None)
-            tgt = Target(city, cinema_name, movie_name, cinema_id, poi, notify_tp)
+            bot_name = t.get("bot", "default")
+            tgt = Target(city, cinema_name, movie_name, cinema_id, poi, notify_tp, bot_name)
             # 若无 cinema_id，则按城市+影院名解析
             if not tgt.cinema_id:
                 city_id = resolve_city_id(city)
@@ -712,16 +781,16 @@ def main(args):
     cleanup_old_logs()              # 启动时清理过期日志
     session = requests.Session()
 
-    # 飞书配置、间隔参数：命令行 > .env(已读入常量) > 默认值
-    global FEISHU_WEBHOOK, FEISHU_SECRET, FEISHU_AT_ALL, BRIEF_INTERVAL, _NO_BRIEF
-    if args.feishu_webhook is not None:
-        FEISHU_WEBHOOK = args.feishu_webhook
-    if args.feishu_secret is not None:
-        FEISHU_SECRET = args.feishu_secret
-    if args.feishu_at_all:
-        FEISHU_AT_ALL = True
+    # 加载飞书机器人配置
+    global BOTS_CONFIG, CLI_BOT, BRIEF_INTERVAL, _NO_BRIEF
+    BOTS_CONFIG = _load_bots()
+    # CLI 覆盖：单目标模式下可用 --feishu-webhook/--feishu-secret 临时指定
+    if args.feishu_webhook:
+        CLI_BOT = {"webhook": args.feishu_webhook, "secret": args.feishu_secret or "",
+                   "at_all": args.feishu_at_all}
     if args.no_feishu:
-        FEISHU_WEBHOOK = ""
+        BOTS_CONFIG = {}
+        CLI_BOT = None
     if args.brief_interval is not None:
         BRIEF_INTERVAL = args.brief_interval
     if args.interval is not None:
@@ -729,7 +798,7 @@ def main(args):
     else:
         interval = INTERVAL
     print("interval: {}".format(interval))
-    
+
     if args.no_brief:
         _NO_BRIEF = True
 
@@ -739,8 +808,11 @@ def main(args):
         print("✗ 没有有效的监控目标，退出。")
         return
 
-    feishu_status = "已启用" + ("（@所有人）" if FEISHU_AT_ALL else "") if FEISHU_WEBHOOK else "未配置（--feishu-webhook 设置）"
-    brief_status = f"每 {BRIEF_INTERVAL}s" if (FEISHU_WEBHOOK and not _NO_BRIEF and BRIEF_INTERVAL > 0) else "关"
+    bot_count = len(BOTS_CONFIG)
+    feishu_status = f"已启用（{bot_count} 个机器人）" if bot_count else "未配置"
+    if CLI_BOT:
+        feishu_status = "已启用（CLI 临时指定）"
+    brief_status = f"每 {BRIEF_INTERVAL}s" if (bot_count and not _NO_BRIEF and BRIEF_INTERVAL > 0) else "关"
 
     print(f"\n开始监控，共 {len(targets)} 个目标")
     print(f"  抓取间隔: {interval}s（±{JITTER}s 抖动）  超时: {TIMEOUT}s  重试: {RETRY}")
@@ -748,7 +820,9 @@ def main(args):
     print(f"  系统通知: {'开' if BEEP_ON_NEW else '关'}    飞书推送: {feishu_status}")
     print(f"  整点简报: {brief_status}")
     for i, t in enumerate(targets, 1):
-        print(f"  [{i}] {t.label}  (cinemaId={t.cinema_id})")
+        bots = _resolve_bot(t)
+        bot_label = f" → bot:{t.bot_name}" if bots else " (无推送)"
+        print(f"  [{i}] {t.label}  (cinemaId={t.cinema_id}{bot_label})")
     print("-" * 66 + "\n")
 
     round_no = 0
@@ -763,8 +837,9 @@ def main(args):
                 risk_streak = 0   # 任一目标成功即重置（保守起见按整体）
                 if ok and brief_due:
                     print(f"[{datetime.now():%H:%M:%S}] 📋 [{target.label}] 发送整点简报...")
+                    bots = _resolve_bot(target)
                     send_brief(target.movie_name, target.cinema_name,
-                               target.prev_dates, target.location)
+                               target.prev_dates, bots, target.location)
                     target.last_brief_ts = time.time()
             except Exception as e:
                 msg = str(e)

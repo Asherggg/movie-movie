@@ -7,15 +7,18 @@
       "city": "上海",
       "cinema": "MOViE MOViE",
       "movie": "奥德赛",
-      "notify_tp": ["IMAX2D"]
+      "notify_tp": ["IMAX2D"],
+      "bot": "default"
     },
     {
       "_comment": "也可直接填 cinema_id 跳过影院名解析，更快更可靠",
       "_comment_notify_tp": "notify_tp 可选，仅列表中的制式才触发推送；不填/空数组 = 全部推送",
+      "_comment_bot": "bot 可选，字符串或字符串数组，引用 bots.json 中的机器人名；不填默认用 default",
       "city": "上海",
       "cinema": "CGV影城（合生汇店）",
       "cinema_id": "12345",
-      "movie": "奥德赛"
+      "movie": "奥德赛",
+      "bot": ["default", "imax"]
     }
   ]
 }

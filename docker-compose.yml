@@ -4,7 +4,7 @@ services:
     image: maoyan-odyssey:latest
     container_name: maoyan-odyssey
     restart: unless-stopped      # 服务器重启或异常退出后自动拉起
-    env_file: .env               # 从 .env 注入飞书 webhook/密钥/简报间隔
+    env_file: .env               # 从 .env 注入运行参数（抓取间隔、简报周期等）
     environment:
       - TZ=Asia/Shanghai         # 容器时区（覆盖基础镜像默认）
     # Docker 日志轮转：stdout 最多 10MB，单个文件防止撑满磁盘
@@ -15,5 +15,9 @@ services:
         max-file: "1"
     volumes:
       - ./logs:/app/logs         # 日志持久化到宿主机，容器重建不丢
+      # 配置以挂载方式注入（改配置后 docker compose restart 即可生效，无需重建镜像）
+      # 注意：宿主机上这两个文件需先存在（cp *.example 生成），否则挂载点会变成目录
+      - ./bots.json:/app/bots.json:ro
+      - ./targets.json:/app/targets.json:ro
     # 如需调整抓取间隔，取消下面注释（单位：秒）
     # command: ["python", "main.py", "--interval", "60"]

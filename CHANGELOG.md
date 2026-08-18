@@ -1,5 +1,28 @@
 # 版本修改记录
 
+## v1.3.0 (2026-08-18)
+
+### 新增
+- **多飞书机器人支持**：新建 `bots.json` 配置文件，定义多个机器人（name→webhook/secret/at_all），每个 target 通过 `bot` 字段引用
+- `bot` 字段支持字符串或字符串数组，单个 target 可同时推送到多个群
+- `bots.json.example` 示例模板
+
+### 修改
+- 飞书配置从 `.env` 移除，全部迁移到 `bots.json`
+- `_feishu_post` / `send_feishu` / `send_brief` 改为接受 bot 列表
+- `Target` 类 `feishu_webhook`/`feishu_secret` 替换为 `bot_name`
+- `main()` 启动时加载 `bots.json`，CLI `--feishu-webhook`/`--feishu-secret` 作为临时覆盖
+- `CONFIG_FILE` 改为基于 `__file__` 的绝对路径，与 `_load_bots`/`_load_dotenv`/`LOG_DIR` 一致
+- Docker 部署改为 volume 挂载 `bots.json` / `targets.json`（改配置无需重建镜像）
+
+### 移除
+- `.env` 中的 `FEISHU_WEBHOOK`、`FEISHU_SECRET`、`FEISHU_AT_ALL`
+
+### 修复
+- 从上级目录运行 `python main.py` 时 `targets.json` 未被加载（回退到单目标 CLI 模式）的问题
+
+---
+
 ## v1.2.0 (2026-08-14)
 
 ### 新增

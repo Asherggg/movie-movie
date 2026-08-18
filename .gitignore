@@ -7,6 +7,9 @@
 # ===== 多目标配置（个人监控目标，不入库；targets.json.example 为公开模板）=====
 targets.json
 
+# ===== 飞书机器人配置（个人密钥，不入库；bots.json.example 为公开模板）=====
+bots.json
+
 # ===== Python =====
 __pycache__/
 *.py[cod]

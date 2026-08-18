@@ -3,6 +3,8 @@ logs/
 __pycache__/
 *.pyc
 .env
+bots.json
+targets.json
 .git/
 Dockerfile
 docker-compose.yml

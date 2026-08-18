@@ -11,7 +11,9 @@ moviemovie/
 ├── requirements.txt     # Python 依赖（仅 requests）
 ├── Dockerfile           # 镜像构建
 ├── docker-compose.yml   # 编排配置
-├── .env                 # 飞书密钥（不入镜像）
+├── .env                 # 运行参数（抓取间隔等，不入镜像）
+├── bots.json            # 飞书机器人配置（volume 挂载，不入镜像）
+├── targets.json         # 监控目标配置（volume 挂载，不入镜像）
 ├── .dockerignore
 └── logs/                # 运行日志（volume 挂载，自动生成）
 ```
@@ -58,6 +60,14 @@ cd /root/maoyan-odyssey
 ls -la   # 应看到 main.py Dockerfile docker-compose.yml .env requirements.txt
 ```
 
+> `.env`、`bots.json`、`targets.json` 含密钥/个人配置，**不入 git 仓库**。若用 `git clone` 方式上传，需手动生成：
+> ```bash
+> cp .env.example .env && vi .env
+> cp bots.json.example bots.json && vi bots.json
+> cp targets.json.example targets.json && vi targets.json
+> ```
+> 这三个文件**必须先存在**，否则 docker-compose 挂载时会把挂载点当成目录创建，导致启动异常。
+
 ---
 
 ## 3. 启动容器
@@ -79,18 +89,19 @@ docker logs -f maoyan-odyssey  # 实时查看日志，Ctrl+C 退出查看
 正常应看到类似输出：
 
 ```
-开始监控「奥德赛」排片
-  影院 ID : 37534   poi : 1153113439
-  ...
-  系统通知: 开    飞书推送: 已启用（@所有人）
+开始监控，共 1 个目标
+  抓取间隔: 10s（±0s 抖动）  超时: 15s  重试: 2
+  系统通知: 关    飞书推送: 已启用（2 个机器人）
+  整点简报: 每 3600s
+  [1] 奥德赛@MOViE MOViE  (cinemaId=37534 → bot:['default'])
 ==================================================================
-[2026-08-07 10:07:50]  影院: MOViE MOViE 影城（前滩太古里店）
+[2026-08-18 10:07:50]  影院: MOViE MOViE 影城（前滩太古里店）
 影片: 奥德赛  ...
-📺 观影日期（4 个）: 2026-08-08 / 2026-08-09 / ...
+📺 观影日期（4 个）: 2026-08-19 / 2026-08-20 / ...
 ℹ️ 首次抓取，以上为当前排片基线。
 ```
 
-看到「飞书推送: 已启用」即环境变量注入成功。首轮建立基线不推送飞书；之后检测到新增场次才会推送到群里。
+看到「飞书推送: 已启用（N 个机器人）」即 `bots.json` 加载成功。首轮建立基线不推送飞书；之后检测到新增场次才会推送到群里。
 
 ---
 
@@ -103,7 +114,7 @@ docker compose ps                 # 查看运行状态
 docker logs -f maoyan-odyssey     # 实时日志
 docker logs --tail 100 maoyan-odyssey   # 最近 100 行
 
-docker compose restart            # 重启
+docker compose restart            # 重启（改配置 .env/bots.json/targets.json 后用它）
 docker compose stop               # 停止
 docker compose down               # 停止并删除容器（镜像/日志保留）
 docker compose up -d --build      # 改代码后重新构建并启动
@@ -169,6 +180,12 @@ find /root/maoyan-odyssey/logs -name "*.jsonl" -mtime +30 -delete
 ```
 
 **Q: 飞书收不到通知？**
-1. 确认 `.env` 里三个变量正确（`docker exec maoyan-odyssey env | grep FEISHU`）
-2. 看容器日志有无「飞书推送失败」提示
+1. 确认 `bots.json` 配置正确（`docker exec maoyan-odyssey cat /app/bots.json`），并检查 `targets.json` 里的 `bot` 字段引用了正确的机器人名
+2. 看容器日志有无「飞书推送失败」提示，启动横幅的「飞书推送: 已启用（N 个机器人）」应显示 N>0
 3. 飞书机器人安全设置若开了「自定义关键词」，关键词需包含卡片内容里的词（如"奥德赛"）
+
+**Q: 改了 `bots.json` / `targets.json` / `.env` 后怎么生效？**
+配置以 volume 挂载，**无需重建镜像**，重启容器即可：
+```bash
+docker compose restart
+```
